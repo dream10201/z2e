@@ -17,8 +17,9 @@ x-common: &common
     - HF_HOME=/models/.hf
     - MODELS_ROOT=/models
     - OV_DEVICE=${OV_DEVICE:-GPU}
-    # 换模型改这个就行；目录名自动派生（Qwen/Qwen3-8B -> Qwen3-8B-int4-ov）
-    - MODEL_ID=${MODEL_ID:-tencent/Hy-MT2-7B}
+    # 固定启动模型用这个；不设则按上次使用的模型 -> MODEL_ALLOWLIST 第一个
+    # -> 内置清单。目录名自动派生（Qwen/Qwen3-8B -> Qwen3-8B-int4-ov）
+    - MODEL_ID=${MODEL_ID:-}
     - WEIGHT_FORMAT=${WEIGHT_FORMAT:-int4}
     # 国内下载慢可以设 HF_ENDPOINT=https://hf-mirror.com
     - HF_ENDPOINT=${HF_ENDPOINT:-}

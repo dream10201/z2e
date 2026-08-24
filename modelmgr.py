@@ -25,16 +25,45 @@ import openvino_genai as ov_genai
 
 MODELS_ROOT = Path(os.environ.get("MODELS_ROOT", "/models"))
 WEIGHT_FORMAT = os.environ.get("WEIGHT_FORMAT", "int4")
-DEFAULT_MODEL = os.environ.get("MODEL_DIR") or os.environ.get("MODEL_ID", "tencent/Hy-MT2-7B")
+DEFAULT_MODEL = os.environ.get("MODEL_DIR") or os.environ.get("MODEL_ID") or ""
 
-# 不设 MODEL_ALLOWLIST 时，允许 API 自动导出的模型：7B 级以下、不用签协议就能下、
+# 不设 MODEL_ALLOWLIST 时，允许 API 自动导出的模型：2B 级以下、不用签协议就能下、
 # N305（~16 GB 内存 + 32EU iGPU）上 INT4 跑得动的
 N305_SAFE_MODELS = [
-    "tencent/Hy-MT2-7B",
     "tencent/Hy-MT2-1.8B",
     "openbmb/MiniCPM5-1B",
-    "Qwen/Qwen3.5-2B",
 ]
+
+# 记录最近一次成功加载的模型，重启时优先装它
+_LAST_MODEL_FILE = MODELS_ROOT / ".last-model"
+
+
+def _last_model() -> str | None:
+    try:
+        return _LAST_MODEL_FILE.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def save_last_model(entry: ModelEntry) -> None:
+    try:
+        _LAST_MODEL_FILE.write_text(entry.source or entry.name)
+    except OSError:
+        pass
+
+
+def default_candidates() -> list[str]:
+    """启动时的加载顺序：上次用的 -> MODEL_DIR/MODEL_ID -> MODEL_ALLOWLIST 第一个
+    -> N305_SAFE_MODELS 第一个。"""
+    out: list[str] = []
+    last = _last_model()
+    if last:
+        out.append(last)
+    if DEFAULT_MODEL:
+        out.append(DEFAULT_MODEL)
+    out += [a for a in _allowlist() or [] if a != "*"][:1]
+    out += N305_SAFE_MODELS[:1]
+    return out
 
 
 def _allowlist() -> list[str] | None:
@@ -49,7 +78,7 @@ def pull_allowed(model_id: str) -> bool:
     """这个模型允许通过 API 触发导出吗？"""
     al = _allowlist()
     if al is None:
-        return model_id in N305_SAFE_MODELS or model_id == DEFAULT_MODEL
+        return model_id in N305_SAFE_MODELS or (bool(DEFAULT_MODEL) and model_id == DEFAULT_MODEL)
     return "*" in al or model_id in al
 
 
@@ -262,6 +291,7 @@ class PipelineManager:
             self._load_seconds = time.perf_counter() - t0
             self._entry = entry
             self._is_vlm = is_vlm(entry.path)
+            save_last_model(entry)
 
     def unload(self) -> None:
         with self.lock:

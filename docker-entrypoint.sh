@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# 启动前确保模型就位：不在就自动导出。关掉自动导出用 AUTO_EXPORT=0。
+# 设了 MODEL_ID 时启动前确保模型就位：不在就自动导出（关掉用 AUTO_EXPORT=0）。
+# 不设 MODEL_ID 则直接启动，模型由服务端按上次使用记录等规则选择。
 set -euo pipefail
 
-MODEL_ID="${MODEL_ID:-tencent/Hy-MT2-7B}"
+MODEL_ID="${MODEL_ID:-}"
 MODELS_ROOT="${MODELS_ROOT:-/models}"
 WEIGHT_FORMAT="${WEIGHT_FORMAT:-int4}"
 AUTO_EXPORT="${AUTO_EXPORT:-1}"
+
+if [ -z "$MODEL_ID" ]; then
+  exec "$@"
+fi
 
 # 目录名派生规则要和 modelmgr.dir_name_for() 保持一致
 if [ -z "${MODEL_DIR:-}" ]; then

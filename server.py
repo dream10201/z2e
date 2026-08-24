@@ -135,8 +135,13 @@ async def _serve_hours_watcher() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _resume_entry
-    # 启动时按 MODEL_ID 预热；没导出就先不加载，等请求指定或调 /admin/pull
-    entry = modelmgr.resolve(modelmgr.DEFAULT_MODEL)
+    # 启动时预热：上次用的 -> MODEL_DIR/MODEL_ID -> MODEL_ALLOWLIST 第一个 ->
+    # N305_SAFE_MODELS 第一个；都没导出就先不加载，等请求指定或调 /admin/pull
+    entry = None
+    for ref in modelmgr.default_candidates():
+        entry = modelmgr.resolve(ref)
+        if entry is not None:
+            break
     if entry is None:
         reg = modelmgr.scan()
         entry = next(iter(reg.values()), None)

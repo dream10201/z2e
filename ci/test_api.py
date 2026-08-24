@@ -318,9 +318,9 @@ def main():
     server._exporter = fake
     try:
         err = expect_error(lambda: post("/v1/chat/completions", {
-            "model": "Qwen/Qwen3-4B", "messages": [{"role": "user", "content": "x"}]}), 503)
+            "model": "tencent/Hy-MT2-1.8B", "messages": [{"role": "user", "content": "x"}]}), 503)
         assert "导出" in err["detail"], err
-        assert fake.started == ["Qwen/Qwen3-4B"], fake.started
+        assert fake.started == ["tencent/Hy-MT2-1.8B"], fake.started
     finally:
         server._exporter = real
     print("请求未导出模型自动触发导出 ok")
