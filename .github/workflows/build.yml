@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: ghcr.io
   IMAGE: ${{ github.repository }}
@@ -68,12 +72,15 @@ jobs:
       - name: entrypoint 在模型缺失时的行为
         run: |
           IMG=$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -1)
-          # AUTO_EXPORT=0 时应该拒绝启动并说清楚原因（而不是抛 traceback，
-          # 也不是在没人预期的时候闷头下 15GB）
+          # 设了 MODEL_ID 且 AUTO_EXPORT=0 时应该拒绝启动并说清楚原因
+          # （而不是抛 traceback，也不是在没人预期的时候闷头下 15GB）
           set +e
-          out=$(docker run --rm -e AUTO_EXPORT=0 "$IMG" python -c "print('不该跑到这')" 2>&1)
+          out=$(docker run --rm -e MODEL_ID=tencent/Hy-MT2-1.8B -e AUTO_EXPORT=0 \
+                "$IMG" python -c "print('不该跑到这')" 2>&1)
           code=$?
           set -e
           echo "$out"
           test $code -ne 0 || { echo "模型缺失时应该退非零"; exit 1; }
           grep -q "找不到模型" <<<"$out" || { echo "没给出提示信息"; exit 1; }
+          # 不设 MODEL_ID 时 entrypoint 直接放行，模型由服务端启动时选择
+          docker run --rm -e AUTO_EXPORT=0 "$IMG" python -c "print('放行 ok')"
