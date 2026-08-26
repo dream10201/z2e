@@ -74,6 +74,8 @@ class StubPipe:
         return _Tok()
 
     def generate(self, prompt, images=None, generation_config=None, streamer=None):
+        if "触发GPU_OOM" in prompt:
+            raise RuntimeError("[GPU] clFlush, error code: -5 CL_OUT_OF_RESOURCES")
         text, chunks = FAKE_OUT, (FAKE_OUT[:4], FAKE_OUT[4:])
         if "帮我查天气" in prompt:
             text, chunks = TOOL_TEXT, TOOL_CHUNKS
@@ -337,6 +339,19 @@ def main():
     finally:
         del os.environ["MODEL_ALLOWLIST"]
     print("MODEL_ALLOWLIST 限制切换 ok")
+
+    # GPU 异常自愈：生成抛 CL_OUT_OF_RESOURCES -> 500，pipeline 被重建，下一个请求正常
+    old_pipe = server._mgr.pipe()
+    try:
+        post("/v1/chat/completions", {"messages": [{"role": "user", "content": "触发GPU_OOM"}]})
+        raise AssertionError("期望 HTTP 500，但请求成功了")
+    except urllib.error.HTTPError as e:
+        assert e.code == 500, e.code
+    assert server._mgr.pipe() is not old_pipe, "pipeline 没有被重建"
+    st, body = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]})
+    assert body["choices"][0]["message"]["content"] == FAKE_OUT, body
+    assert get("/health")[1]["status"] == "ok"
+    print("GPU 异常自愈 ok")
 
     print("--- API 冒烟通过 ---")
 

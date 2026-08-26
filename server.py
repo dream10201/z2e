@@ -599,12 +599,28 @@ def _res_text(res) -> str:
     return texts[0] if texts else str(res)
 
 
+def _recover_gpu(e: BaseException) -> None:
+    """GPU 层异常（CL_OUT_OF_RESOURCES 等）后 pipeline 处于坏状态，不重建的话
+    后续请求会一直 500。调用方必须已持有 _mgr.gen_lock。"""
+    if not (isinstance(e, RuntimeError) and ("[GPU]" in str(e) or "CL_" in str(e))):
+        return
+    print(f"[recover] GPU 异常，重建 pipeline: {e}", file=sys.stderr)
+    try:
+        _mgr.reload()
+    except Exception as le:
+        print(f"[recover] 重建失败，模型已卸载: {le}", file=sys.stderr)
+
+
 def _generate(prompt: str, cfg, images: list) -> tuple[str, int, int]:
     """调用方必须已持有 _mgr.gen_lock。返回 (文本, completion_tokens, prompt_tokens)。"""
-    if images:
-        res = _mgr.pipe().generate(prompt, images=images, generation_config=cfg)
-    else:
-        res = _mgr.pipe().generate(prompt, generation_config=cfg)
+    try:
+        if images:
+            res = _mgr.pipe().generate(prompt, images=images, generation_config=cfg)
+        else:
+            res = _mgr.pipe().generate(prompt, generation_config=cfg)
+    except RuntimeError as e:
+        _recover_gpu(e)
+        raise
     n_out, n_in = _token_counts(res)
     return _res_text(res), n_out, n_in
 
@@ -647,6 +663,7 @@ def _generate_stream(prompt: str, cfg, stats: dict[str, int], images: list) -> I
             if item is None:
                 return
             if isinstance(item, BaseException):
+                _recover_gpu(item)
                 raise item
             yield item
     finally:

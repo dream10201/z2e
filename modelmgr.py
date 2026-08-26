@@ -299,6 +299,15 @@ class PipelineManager:
             self._entry = None
             self._is_vlm = False
 
+    def reload(self) -> None:
+        """销毁并重建当前 pipeline。GPU 异常（如 CL_OUT_OF_RESOURCES）后
+        infer request 可能已损坏，只有重建才能恢复。"""
+        with self.lock:
+            entry = self._entry
+            self.unload()
+            if entry is not None:
+                self.load(entry)
+
 
 # ---------- 后台导出 ----------
 
