@@ -39,6 +39,15 @@ docker run -d --name z2e --device /dev/dri \
 
 `AUTO_EXPORT=0` 关闭自动导出，此时模型缺失会拒绝启动。
 
+## Web 页面
+
+浏览器打开 `http://localhost:8000/`：
+
+- **翻译**：选语言和模型，流式出译文，`Ctrl + Enter` 提交。提示词模板、温度、
+  最大输出 token 在「设置」里改，保存在浏览器本地。
+- **模型**：查看状态、切换已导出的模型、导出新模型。
+- **设置**：热改服务设置（见下文 `/admin/settings`）。设了 `ADMIN_TOKEN` 时在这里填令牌。
+
 ## 换模型
 
 `MODEL_ID` 收 HF repo id，目录名自动派生（`Qwen/Qwen3-8B` → `Qwen3-8B-int4-ov`）：
@@ -87,6 +96,9 @@ OpenAPI 文档在 `/docs`，schema 在 `/openapi.json`。
 | `POST /admin/load` | 显式预热/切换模型 |
 | `POST /admin/pull` | 后台导出一个 HF 模型 |
 | `GET /admin/pull` | 查导出状态 |
+| `GET /admin/settings` | 查看可热改的设置 |
+| `PUT /admin/settings` | 热改设置 |
+| `GET /` | Web 页面 |
 
 `/v1/chat/completions` 参数：`model`（可空，给了就运行时切换）、`messages`、
 `max_completion_tokens` / `max_tokens`（前者优先，默认 2048、上限 32768）、
@@ -129,8 +141,19 @@ curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '
 system prompt，模型输出的 `<tool_call>{...}</tool_call>` 解析回标准格式。
 前提是模型按这个格式训练过（Qwen、Hermes 系都是）。
 
-**并发是串行的**：全局锁排队处理，排队超过 `GEN_WAIT_SECONDS`（默认 300）回
-503 + `Retry-After`。客户端中途断连会立刻叫停生成、释放锁。
+**并发是串行的**：全局锁排队处理，排队超过 `GEN_WAIT_SECONDS`（默认 300）或
+排队数超过 32 回 503 + `Retry-After`。流式请求的客户端中途断连会叫停生成、释放锁。
+
+**热改设置**：`PUT /admin/settings` 只传要改的项，立即生效并存到
+`$MODELS_ROOT/.z2e-settings.json`，优先于环境变量；值给 `null` 恢复成环境变量的值。
+可改的项：`device`、`threads`、`prefix_caching`、`gen_wait_seconds`、`serve_hours`
+（对应下表的 `OV_DEVICE`、`OV_THREADS`、`OV_PREFIX_CACHING`、`GEN_WAIT_SECONDS`、
+`SERVE_HOURS`）。改前三项会重新加载当前模型，加载失败则回滚。
+
+```bash
+curl -X PUT localhost:8000/admin/settings -H 'Content-Type: application/json' \
+     -d '{"serve_hours": "09:00-18:00", "threads": 6}'
+```
 
 **鉴权**：`/v1/*` 无鉴权；设了 `ADMIN_TOKEN` 后 `/admin/*` 要带
 `Authorization: Bearer <token>`。不要直接暴露到公网。
@@ -196,7 +219,7 @@ docker run --rm --device /dev/dri --entrypoint clinfo \
 
 `.github/workflows/build.yml` 在 push 到 `main` 或打 `v*` tag 时构建镜像并推到
 GHCR，然后跑 `ci/smoke.sh`：驱动与运行时可用性检查、`ci/test_concurrency.py`
-（并发切换模型时响应上报与实际一致）、`ci/test_api.py`（假模型 + stub pipeline
-的 API 冒烟）、`AUTO_EXPORT=0` 拒绝启动。
+（并发切换模型时响应上报与实际一致、流式断连后释放锁、排队封顶）、`ci/test_api.py`
+（假模型 + stub pipeline 的 API 冒烟）、`AUTO_EXPORT=0` 拒绝启动。
 
 runner 上没有 iGPU，GPU 路径和实际 tok/s 要在真机上验证。

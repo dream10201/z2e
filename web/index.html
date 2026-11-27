@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>z2e</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fed'/%3E%3Cpath d='M9 10h14L9 22h14' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f5f6f8; --surface: #fff; --surface-2: #f0f2f5; --border: #dfe3e8;
+  --text: #1a1d21; --muted: #667085; --accent: #2f6fed; --accent-text: #fff;
+  --ok: #17a34a; --warn: #d97706; --err: #dc2626; --err-bg: #fef2f2;
+  --radius: 12px; --shadow: 0 1px 2px rgb(16 24 40 / .06), 0 1px 3px rgb(16 24 40 / .08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --surface: #181b21; --surface-2: #20242c; --border: #2c313a;
+    --text: #e7e9ee; --muted: #98a2b3; --accent: #5b8def; --accent-text: #0b1020;
+    --ok: #34d399; --warn: #fbbf24; --err: #f87171; --err-bg: #2a1517;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+header {
+  position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 20px;
+  padding: 0 24px; height: 56px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.brand { font-weight: 700; font-size: 18px; letter-spacing: -.02em; }
+.brand span { color: var(--accent); }
+nav { display: flex; gap: 4px; flex: 1; }
+nav button {
+  border: 0; background: none; color: var(--muted); font: inherit; font-weight: 500;
+  padding: 6px 14px; border-radius: 8px; cursor: pointer;
+}
+nav button:hover { color: var(--text); background: var(--surface-2); }
+nav button[aria-selected="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.pill {
+  display: flex; align-items: center; gap: 8px; max-width: 40vw; padding: 4px 12px;
+  border: 1px solid var(--border); border-radius: 999px; font-size: 13px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.err { background: var(--err); }
+main { max-width: 1120px; margin: 0 auto; padding: 24px; }
+section[hidden] { display: none; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 20px; margin-bottom: 16px;
+}
+.card h2 { margin: 0 0 4px; font-size: 16px; }
+.card > p.hint { margin: 0 0 16px; }
+.hint { color: var(--muted); font-size: 13px; }
+button, select, input, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn {
+  border: 1px solid var(--border); background: var(--surface); border-radius: 8px;
+  padding: 6px 14px; cursor: pointer; font-weight: 500; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--surface-2); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+.btn.link { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 400; font-size: 13px; }
+select, input[type=text], input[type=password], input[type=number], textarea {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+}
+/* 翻译 */
+.langbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.langbar .spacer { flex: 1; }
+.model-pick { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); font-size: 13px; }
+.model-pick select { min-width: 0; flex: 1; color: var(--text); font-size: 15px; }
+.panes { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.pane {
+  display: flex; flex-direction: column; min-height: 420px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden;
+}
+.pane:focus-within { border-color: var(--accent); }
+.pane textarea, .pane .out {
+  flex: 1; border: 0; border-radius: 0; padding: 16px; font-size: 17px; line-height: 1.7;
+  resize: none; background: none; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto;
+}
+.pane .out:empty::before { content: attr(data-placeholder); color: var(--muted); }
+.pane footer {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-top: 1px solid var(--border);
+  color: var(--muted); font-size: 13px;
+}
+.pane footer .spacer { flex: 1; }
+.banner {
+  margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: var(--err-bg);
+  color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 40%, transparent);
+}
+/* 模型 / 设置 */
+dl.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px 24px; margin: 12px 0 0; }
+dl.facts dt { color: var(--muted); font-size: 13px; }
+dl.facts dd { margin: 0; font-weight: 500; overflow-wrap: anywhere; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-size: 13px; font-weight: 500; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.name { font-weight: 500; overflow-wrap: anywhere; }
+.tag {
+  display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 500;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
+}
+.tag.ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row input[type=text], .row input[type=password] { flex: 1; min-width: 200px; }
+.field { display: grid; grid-template-columns: 180px 1fr; gap: 6px 16px; align-items: start; padding: 12px 0; border-top: 1px solid var(--border); }
+.field:first-of-type { border-top: 0; }
+.field > label { font-weight: 500; padding-top: 6px; }
+.field input[type=text], .field input[type=number], .field textarea { width: 100%; max-width: 360px; }
+.field textarea { max-width: none; min-height: 96px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+.field .hint { display: block; margin-top: 4px; }
+.field input[type=checkbox] { width: 18px; height: 18px; margin-top: 8px; accent-color: var(--accent); }
+.toast {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); max-width: min(90vw, 640px);
+  padding: 10px 18px; border-radius: 10px; background: var(--text); color: var(--bg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .25); z-index: 10;
+}
+.toast.err { background: var(--err); color: #fff; }
+.toast[hidden] { display: none; }
+@media (max-width: 760px) {
+  header { padding: 0 12px; gap: 8px; } main { padding: 12px; }
+  .panes { grid-template-columns: 1fr; } .pane { min-height: 240px; }
+  .field { grid-template-columns: 1fr; } .pill { max-width: 30vw; }
+  .langbar .spacer { display: none; } .model-pick { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) { .btn, nav button { transition: background .15s, filter .15s; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">z2<span>e</span></div>
+  <nav role="tablist" aria-label="页面">
+    <button role="tab" data-tab="translate" aria-controls="translate">翻译</button>
+    <button role="tab" data-tab="models" aria-controls="models">模型</button>
+    <button role="tab" data-tab="settings" aria-controls="settings">设置</button>
+  </nav>
+  <div class="pill" id="pill" title="服务状态"><span class="dot" id="pill-dot"></span><span id="pill-text">连接中…</span></div>
+</header>
+
+<main>
+<section id="translate" role="tabpanel">
+  <div class="langbar">
+    <select id="src" aria-label="源语言"></select>
+    <button class="btn" id="swap" title="交换语言" aria-label="交换语言">⇄</button>
+    <select id="tgt" aria-label="目标语言"></select>
+    <span class="spacer"></span>
+    <label class="model-pick">模型 <select id="model"></select></label>
+  </div>
+  <div class="panes">
+    <div class="pane">
+      <textarea id="input" aria-label="原文" placeholder="输入要翻译的文本，Ctrl + Enter 翻译" autofocus></textarea>
+      <footer>
+        <span id="count">0 字</span>
+        <button class="btn link" id="clear">清空</button>
+        <span class="spacer"></span>
+        <button class="btn" id="stop" hidden>停止</button>
+        <button class="btn primary" id="go">翻译</button>
+      </footer>
+    </div>
+    <div class="pane">
+      <div class="out" id="output" aria-label="译文" aria-live="polite" data-placeholder="译文"></div>
+      <footer>
+        <span id="stats"></span>
+        <span class="spacer"></span>
+        <button class="btn" id="copy" disabled>复制</button>
+      </footer>
+    </div>
+  </div>
+  <div class="banner" id="error" role="alert" hidden></div>
+</section>
+
+<section id="models" role="tabpanel" hidden>
+  <div class="card">
+    <h2>当前状态</h2>
+    <dl class="facts" id="facts"></dl>
+  </div>
+  <div class="card">
+    <h2>已导出的模型</h2>
+    <p class="hint">一次只驻留一个模型，加载另一个会先卸载当前的。</p>
+    <table>
+      <thead><tr><th>模型</th><th>来源</th><th class="num">大小</th><th></th></tr></thead>
+      <tbody id="model-rows"></tbody>
+    </table>
+    <p class="hint" id="model-empty" hidden>还没有已导出的模型。</p>
+  </div>
+  <div class="card">
+    <h2>导出新模型</h2>
+    <p class="hint" id="pull-hint"></p>
+    <div class="row">
+      <input type="text" id="pull-id" list="pullable" placeholder="HF repo id，例如 tencent/Hy-MT2-1.8B" aria-label="HF repo id">
+      <datalist id="pullable"></datalist>
+      <button class="btn primary" id="pull-go">开始导出</button>
+    </div>
+    <p id="pull-status" class="hint" aria-live="polite"></p>
+  </div>
+</section>
+
+<section id="settings" role="tabpanel" hidden>
+  <div class="card" id="token-card">
+    <h2>管理令牌</h2>
+    <p class="hint" id="token-hint"></p>
+    <div class="row">
+      <input type="password" id="token" autocomplete="off" aria-label="管理令牌" placeholder="ADMIN_TOKEN">
+      <button class="btn" id="token-save">保存</button>
+    </div>
+  </div>
+  <form class="card" id="server-form">
+    <h2>服务设置</h2>
+    <p class="hint">保存后立即生效并持久化，优先于环境变量。改设备、线程数、前缀缓存会重新加载当前模型。</p>
+    <div class="field">
+      <label for="s-device">推理设备</label>
+      <div><input type="text" id="s-device" name="device" list="devices" required>
+        <datalist id="devices"><option value="GPU"><option value="CPU"><option value="AUTO"></datalist>
+        <span class="hint">GPU / CPU / AUTO <button type="button" class="btn link" data-reset="device" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="field">
+      <label for="s-threads">CPU 线程数</label>
+      <div><input type="number" id="s-threads" name="threads" min="1" max="512" required>
+        <span class="hint">只在设备为 CPU 时生效 <button type="button" class="btn link" data-reset="threads" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="field">
+      <label for="s-prefix_caching">前缀缓存</label>
+      <div><input type="checkbox" id="s-prefix_caching" name="prefix_caching">
+        <span class="hint">多轮对话只计算新增部分，KV cache 常驻内存 <button type="button" class="btn link" data-reset="prefix_caching" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="field">
+      <label for="s-gen_wait_seconds">排队上限（秒）</label>
+      <div><input type="number" id="s-gen_wait_seconds" name="gen_wait_seconds" min="1" max="86400" step="any" required>
+        <span class="hint">请求排队超过这个时间返回 503 <button type="button" class="btn link" data-reset="gen_wait_seconds" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="field">
+      <label for="s-serve_hours">服务时段</label>
+      <div><input type="text" id="s-serve_hours" name="serve_hours" placeholder="09:00-18:00" pattern="\s*(\d{1,2}(:\d{1,2})?\s*-\s*\d{1,2}(:\d{1,2})?)?\s*">
+        <span class="hint">服务器本地时间，支持跨零点；时段外卸载模型，留空为全天 <button type="button" class="btn link" data-reset="serve_hours" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="row" style="margin-top:12px"><button class="btn primary" id="server-save">保存</button></div>
+    <dl class="facts" id="readonly" style="margin-top:20px"></dl>
+  </form>
+  <form class="card" id="prefs-form">
+    <h2>翻译设置</h2>
+    <p class="hint">只保存在这个浏览器里。</p>
+    <div class="field">
+      <label for="p-temperature">温度</label>
+      <div><input type="number" id="p-temperature" min="0" max="2" step="0.1" required>
+        <span class="hint">0 为确定性输出</span></div>
+    </div>
+    <div class="field">
+      <label for="p-max_tokens">最大输出 token</label>
+      <div><input type="number" id="p-max_tokens" min="1" max="32768" required></div>
+    </div>
+    <div class="field">
+      <label for="p-template">提示词模板</label>
+      <div><textarea id="p-template" spellcheck="false"></textarea>
+        <span class="hint">留空使用内置模板。占位符：{text} 原文，{target} / {target_en} 目标语言中英文名，{source} / {source_en} 源语言。</span></div>
+    </div>
+    <div class="row" style="margin-top:12px"><button class="btn primary">保存</button></div>
+  </form>
+</section>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const LANGS = [
+  ["zh", "简体中文", "Chinese"], ["zh-Hant", "繁体中文", "Traditional Chinese"], ["yue", "粤语", "Cantonese"],
+  ["en", "英语", "English"], ["ja", "日语", "Japanese"], ["ko", "韩语", "Korean"],
+  ["fr", "法语", "French"], ["de", "德语", "German"], ["es", "西班牙语", "Spanish"],
+  ["pt", "葡萄牙语", "Portuguese"], ["it", "意大利语", "Italian"], ["ru", "俄语", "Russian"],
+  ["ar", "阿拉伯语", "Arabic"], ["tr", "土耳其语", "Turkish"], ["th", "泰语", "Thai"],
+  ["vi", "越南语", "Vietnamese"], ["id", "印尼语", "Indonesian"], ["ms", "马来语", "Malay"],
+  ["hi", "印地语", "Hindi"], ["nl", "荷兰语", "Dutch"], ["pl", "波兰语", "Polish"], ["uk", "乌克兰语", "Ukrainian"],
+].map(([code, zh, en]) => ({ code, zh, en }));
+const lang = (code) => LANGS.find((l) => l.code === code);
+const isChinese = (l) => ["zh", "zh-Hant", "yue"].includes(l.code);
+
+const store = {
+  get(key, fallback) {
+    try { return JSON.parse(localStorage.getItem("z2e." + key)) ?? fallback; } catch { return fallback; }
+  },
+  set(key, value) { try { localStorage.setItem("z2e." + key, JSON.stringify(value)); } catch { /* 隐私模式 */ } },
+};
+let prefs = { temperature: 0, max_tokens: 2048, template: "", ...store.get("prefs", {}) };
+let health = null;
+
+// ---------- 通用 ----------
+async function api(path, { method = "GET", body, admin = false, signal } = {}) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const token = store.get("token", "");
+  if (admin && token) headers.Authorization = "Bearer " + token;
+  const r = await fetch(path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try {
+      const j = await r.json();
+      msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail ?? j);
+    } catch { /* 不是 JSON */ }
+    if (r.status === 401) msg = "需要管理令牌，请到「设置」里填写";
+    throw Object.assign(new Error(msg), { status: r.status });
+  }
+  return r;
+}
+const getJSON = async (path, opts) => (await api(path, opts)).json();
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.toggle("err", isError);
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 6000 : 2500);
+}
+const fail = (e) => toast(e.message, true);
+
+async function busy(btn, label, fn) {
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = label;
+  try { return await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; btn.textContent = old; }
+}
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+function renderFactList(dl, facts) {
+  dl.replaceChildren(...facts.map(([k, v]) => el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v }))));
+}
+const fmtSize = (n) => (n >= 1 << 30 ? (n / (1 << 30)).toFixed(1) + " GB" : Math.round(n / (1 << 20)) + " MB");
+function fmtDuration(s) {
+  s = Math.round(s);
+  return s < 60 ? `${s} 秒` : s < 3600 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${Math.floor(s / 3600)} 小时 ${Math.floor(s % 3600 / 60)} 分`;
+}
+
+// ---------- 标签页 ----------
+const TABS = ["translate", "models", "settings"];
+function showTab(name) {
+  if (!TABS.includes(name)) name = "translate";
+  for (const t of TABS) {
+    $(t).hidden = t !== name;
+    document.querySelector(`[data-tab="${t}"]`).setAttribute("aria-selected", t === name);
+  }
+  if (name === "models") refreshModels();
+  if (name === "settings") loadSettings();
+}
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => { location.hash = b.dataset.tab; };
+window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+
+// ---------- 服务状态 ----------
+const STATUS = {
+  ok: ["ok", "运行中"], sleeping: ["warn", "服务时段外"], "no-model": ["warn", "未加载模型"],
+};
+async function refreshHealth() {
+  try {
+    health = await getJSON("/health");
+    const [cls, text] = STATUS[health.status] ?? ["warn", health.status];
+    $("pill-dot").className = "dot " + cls;
+    $("pill-text").textContent = health.model ? `${health.model} · ${health.device}` : text;
+  } catch {
+    health = null;
+    $("pill-dot").className = "dot err";
+    $("pill-text").textContent = "服务不可达";
+  }
+  renderFacts();
+  renderModelSelect();
+}
+
+function renderFacts() {
+  const h = health;
+  const facts = h ? [
+    ["状态", (STATUS[h.status] ?? [0, h.status])[1]],
+    ["模型", h.model ?? "—"],
+    ["设备", h.device],
+    ["图片输入", h.multimodal ? "支持" : "不支持"],
+    ["加载耗时", h.model ? h.load_seconds + " 秒" : "—"],
+    ["服务时段", h.serve_hours || "全天"],
+  ] : [["状态", "服务不可达"]];
+  renderFactList($("facts"), facts);
+}
+
+let modelSelectKey;
+function renderModelSelect() {
+  const sel = $("model");
+  const names = health?.available ?? [];
+  const key = JSON.stringify([health?.model, names]);
+  if (key === modelSelectKey) return;
+  modelSelectKey = key;
+  const want = sel.value || store.get("model", "");
+  sel.replaceChildren(
+    el("option", { value: "", textContent: health?.model ? `当前（${health.model}）` : "当前模型" }),
+    ...names.map((n) => el("option", { value: n, textContent: n })),
+  );
+  sel.value = names.includes(want) ? want : "";
+}
+$("model").onchange = () => store.set("model", $("model").value);
+
+// ---------- 翻译 ----------
+function fillLangs() {
+  $("src").replaceChildren(el("option", { value: "", textContent: "自动检测" }),
+    ...LANGS.map((l) => el("option", { value: l.code, textContent: l.zh })));
+  $("tgt").replaceChildren(...LANGS.map((l) => el("option", { value: l.code, textContent: l.zh })));
+  $("src").value = store.get("src", "");
+  $("tgt").value = store.get("tgt", "zh");
+  if (!$("tgt").value) $("tgt").value = "zh";
+}
+$("src").onchange = () => store.set("src", $("src").value);
+$("tgt").onchange = () => store.set("tgt", $("tgt").value);
+$("swap").onclick = () => {
+  const src = $("src").value, tgt = $("tgt").value;
+  $("tgt").value = src || (tgt === "zh" ? "en" : "zh");
+  $("src").value = tgt;
+  $("src").onchange(); $("tgt").onchange();
+  const out = $("output").textContent;
+  if (out) { $("input").value = out; $("output").textContent = ""; updateCount(); }
+};
+
+function buildPrompt(text, src, tgt) {
+  if (prefs.template.trim()) {
+    const vars = { text, target: tgt.zh, target_en: tgt.en, source: src?.zh ?? "自动检测", source_en: src?.en ?? "auto" };
+    const out = prefs.template.replace(/\{(text|target_en|target|source_en|source)\}/g, (_, k) => vars[k]);
+    return prefs.template.includes("{text}") ? out : out + "\n\n" + text;
+  }
+  const chinese = isChinese(tgt) || (src ? isChinese(src) : /[\u4e00-\u9fff]/.test(text));
+  return chinese
+    ? `把下面的文本翻译成${tgt.zh}，不要额外解释。\n\n${text}`
+    : `Translate the following segment into ${tgt.en}, without additional explanation.\n\n${text}`;
+}
+
+function updateCount() {
+  $("count").textContent = [...$("input").value].length + " 字";
+}
+$("input").oninput = updateCount;
+$("input").onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); translate(); } };
+$("clear").onclick = () => { $("input").value = ""; $("output").textContent = ""; $("stats").textContent = ""; $("copy").disabled = true; updateCount(); $("input").focus(); };
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("output").textContent); toast("已复制"); }
+  catch { toast("复制失败，请手动选择文本", true); }
+};
+
+let aborter = null;
+$("stop").onclick = () => aborter?.abort();
+$("go").onclick = translate;
+
+async function translate() {
+  const text = $("input").value.trim();
+  if (!text || aborter) return;
+  const out = $("output");
+  out.textContent = "";
+  $("error").hidden = true;
+  $("stats").textContent = "等待模型…";
+  $("copy").disabled = true;
+  $("go").disabled = true;
+  $("stop").hidden = false;
+  aborter = new AbortController();
+  const t0 = performance.now();
+  let firstAt = 0, usage = null;
+  try {
+    const body = {
+      messages: [{ role: "user", content: buildPrompt(text, lang($("src").value), lang($("tgt").value)) }],
+      stream: true, stream_options: { include_usage: true },
+      temperature: prefs.temperature, max_tokens: prefs.max_tokens,
+    };
+    if ($("model").value) body.model = $("model").value;
+    const r = await api("/v1/chat/completions", { method: "POST", body, signal: aborter.signal });
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+        const d = JSON.parse(line.slice(6));
+        if (d.error) throw new Error(d.error.message);
+        if (d.usage) usage = d.usage;
+        const piece = d.choices?.[0]?.delta?.content;
+        if (piece) {
+          firstAt ||= performance.now();
+          out.append(piece);
+          out.scrollTop = out.scrollHeight;
+          $("stats").textContent = "翻译中…";
+        }
+        if (d.choices?.[0]?.finish_reason === "length") toast("输出达到 token 上限被截断，可在「设置」里调大", true);
+      }
+    }
+    const total = (performance.now() - t0) / 1000;
+    const parts = [`${total.toFixed(1)} 秒`];
+    if (usage?.completion_tokens) {
+      parts.push(`${usage.completion_tokens} tokens`);
+      const genSecs = (performance.now() - firstAt) / 1000;
+      if (usage.completion_tokens > 1 && genSecs > 0) parts.push(`${((usage.completion_tokens - 1) / genSecs).toFixed(1)} tok/s`);
+    }
+    $("stats").textContent = parts.join(" · ");
+  } catch (e) {
+    if (e.name === "AbortError") {
+      $("stats").textContent = "已停止";
+    } else {
+      $("stats").textContent = "";
+      $("error").textContent = e instanceof TypeError ? "连接服务失败：" + e.message : e.message;
+      $("error").hidden = false;
+    }
+  } finally {
+    aborter = null;
+    $("go").disabled = false;
+    $("stop").hidden = true;
+    $("copy").disabled = !out.textContent;
+    refreshHealth();
+  }
+}
+
+// ---------- 模型 ----------
+async function refreshModels() {
+  await refreshHealth();
+  let models = [];
+  try { models = (await getJSON("/v1/models")).data; } catch (e) { fail(e); }
+  loadSettings();
+  $("model-empty").hidden = models.length > 0;
+  $("model-rows").replaceChildren(...models.map((m) => {
+    const current = m.id === health?.model;
+    const name = el("td", { className: "name", textContent: m.id });
+    if (current) name.append(el("span", { className: "tag ok", textContent: "使用中" }));
+    if (m.multimodal) name.append(el("span", { className: "tag", textContent: "图片" }));
+    const btn = el("button", { className: "btn", textContent: "加载", disabled: current });
+    btn.onclick = () => busy(btn, "加载中…", async () => {
+      const r = await getJSON("/admin/load", { method: "POST", body: { model: m.id }, admin: true });
+      toast(`已加载 ${r.loaded}（${r.load_seconds} 秒）`);
+    }).then(refreshModels);
+    return el("tr", {}, name, el("td", { textContent: m.source ?? "—" }),
+      el("td", { className: "num", textContent: fmtSize(m.size_bytes) }), el("td", { className: "num" }, btn));
+  }));
+  refreshPull();
+}
+
+const PULL_STATUS = { idle: "", pending: "排队中", running: "导出中", done: "导出完成", failed: "导出失败" };
+let pullTimer, lastPull = "";
+async function refreshPull() {
+  clearTimeout(pullTimer);
+  if ($("models").hidden) return;
+  try {
+    const s = await getJSON("/admin/pull", { admin: true });
+    const active = s.status === "pending" || s.status === "running";
+    $("pull-go").disabled = active || s.export_available === false;
+    $("pull-status").textContent = s.status === "idle"
+      ? (s.export_available ? "" : "当前环境没有导出依赖（torch / optimum / nncf），无法导出。")
+      : `${s.model}：${PULL_STATUS[s.status] ?? s.status}，已用 ${fmtDuration(s.elapsed_seconds)}` +
+        (s.message ? `。${s.message}` : active ? "。进度详情见容器日志。" : "");
+    if (lastPull === "running" && s.status === "done") { lastPull = s.status; return refreshModels(); }
+    lastPull = s.status;
+    if (active) pullTimer = setTimeout(refreshPull, 5000);
+  } catch (e) {
+    $("pull-status").textContent = e.message;
+  }
+}
+$("pull-go").onclick = () => {
+  const model = $("pull-id").value.trim();
+  if (!model) return $("pull-id").focus();
+  busy($("pull-go"), "提交中…", async () => {
+    const r = await getJSON("/admin/pull", { method: "POST", body: { model }, admin: true });
+    toast(r.message ?? `已开始导出 ${r.model}`);
+  }).then(refreshPull);
+};
+
+// ---------- 设置 ----------
+const FIELDS = ["device", "threads", "prefix_caching", "gen_wait_seconds", "serve_hours"];
+let server = null;
+const fieldValue = (k) => {
+  const input = $("s-" + k);
+  return input.type === "checkbox" ? input.checked : input.type === "number" ? Number(input.value) : input.value.trim();
+};
+function renderSettings(s) {
+  server = s;
+  for (const k of FIELDS) {
+    const input = $("s-" + k);
+    if (input.type === "checkbox") input.checked = s.values[k]; else input.value = s.values[k];
+    document.querySelector(`[data-reset="${k}"]`).hidden = !s.overridden.includes(k);
+  }
+  const ro = s.readonly;
+  const facts = [
+    ["模型目录", ro.models_root], ["量化格式", ro.weight_format],
+    ["模型允许列表", ro.model_allowlist || "未设置"],
+  ];
+  renderFactList($("readonly"), facts);
+  $("pullable").replaceChildren(...ro.pullable.map((v) => el("option", { value: v })));
+  $("pull-hint").textContent = ro.model_allowlist
+    ? `允许导出的模型由 MODEL_ALLOWLIST 决定：${ro.model_allowlist}`
+    : `未设置 MODEL_ALLOWLIST 时只能导出内置清单：${ro.pullable.join("、")}`;
+}
+async function loadSettings() {
+  $("token").value = store.get("token", "");
+  $("token-hint").textContent = health?.admin_auth
+    ? "服务端设置了 ADMIN_TOKEN，管理模型和修改设置需要它。只保存在这个浏览器里。"
+    : "服务端没有设置 ADMIN_TOKEN，无需填写。";
+  for (const k of ["temperature", "max_tokens", "template"]) $("p-" + k).value = prefs[k];
+  try { renderSettings(await getJSON("/admin/settings", { admin: true })); } catch (e) { fail(e); }
+}
+async function saveSettings(patch) {
+  if (!Object.keys(patch).length) return toast("没有改动");
+  await busy($("server-save"), "应用中…", async () => {
+    renderSettings(await getJSON("/admin/settings", { method: "PUT", body: patch, admin: true }));
+    toast("已保存");
+  });
+  refreshHealth();
+}
+$("server-form").onsubmit = (e) => {
+  e.preventDefault();
+  if (!server) return loadSettings();
+  saveSettings(Object.fromEntries(FIELDS.map((k) => [k, fieldValue(k)]).filter(([k, v]) => v !== server.values[k])));
+};
+for (const b of document.querySelectorAll("[data-reset]")) b.onclick = () => saveSettings({ [b.dataset.reset]: null });
+$("token-save").onclick = async () => {
+  store.set("token", $("token").value.trim());
+  await loadSettings();
+  toast("已保存");
+};
+$("prefs-form").onsubmit = (e) => {
+  e.preventDefault();
+  prefs = { temperature: Number($("p-temperature").value), max_tokens: Number($("p-max_tokens").value), template: $("p-template").value };
+  store.set("prefs", prefs);
+  toast("已保存");
+};
+
+// ---------- 启动 ----------
+fillLangs();
+updateCount();
+refreshHealth().then(() => showTab(location.hash.slice(1)));
+setInterval(() => { if (document.visibilityState === "visible") refreshHealth(); }, 5000);
+</script>
+</body>
+</html>

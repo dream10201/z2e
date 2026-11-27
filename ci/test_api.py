@@ -49,13 +49,13 @@ class _Tok:
         return "|".join(m["content"] for m in messages)
 
 
-class _Res(str):
-    @property
-    def perf_metrics(self):
-        class M:
-            def get_num_generated_tokens(self):
-                return 7
-        return M()
+class _Res:
+    def __init__(self, text):
+        self.texts = [text]
+
+    class perf_metrics:
+        get_num_generated_tokens = staticmethod(lambda: 7)
+        get_num_input_tokens = staticmethod(lambda: 3)
 
 
 # 模拟 Qwen/Hermes 风格的工具调用输出；流式分片故意切在标签中间，
@@ -68,12 +68,22 @@ TOOL_CHUNKS = ('好的<tool_', 'call>{"name": "get_weather", "arg',
 
 class StubPipe:
     def __init__(self, path):
+        if config.runtime.device == "BAD":
+            raise RuntimeError("没有这个设备")
         self.path = path
 
     def get_tokenizer(self):
         return _Tok()
 
-    def generate(self, prompt, images=None, generation_config=None, streamer=None):
+    def generate(self, inputs, images=None, generation_config=None, streamer=None):
+        # 和真 pipeline 一样：VLMPipeline 收 str；LLMPipeline 收 list 才回带 token
+        # 统计的结果，收 str 只回裸字符串
+        if "VLM" in self.path:
+            prompt = inputs
+        elif isinstance(inputs, str):
+            return FAKE_OUT
+        else:
+            (prompt,) = inputs
         if "触发GPU_OOM" in prompt:
             raise RuntimeError("[GPU] clFlush, error code: -5 CL_OUT_OF_RESOURCES")
         text, chunks = FAKE_OUT, (FAKE_OUT[:4], FAKE_OUT[4:])
@@ -91,9 +101,10 @@ class StubPipe:
         return _Res(text)
 
 
+import config  # noqa: E402
 import modelmgr  # noqa: E402
 
-modelmgr.make_pipe = lambda model, device, cache: StubPipe(model)
+modelmgr.make_pipe = StubPipe
 
 import server  # noqa: E402
 
@@ -106,10 +117,10 @@ def get(path):
         return r.status, json.load(r)
 
 
-def post(path, body, raw=False):
+def post(path, body, raw=False, method="POST", headers=None):
     req = urllib.request.Request(
-        BASE + path, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
+        BASE + path, data=json.dumps(body).encode(), method=method,
+        headers={"Content-Type": "application/json", **(headers or {})},
     )
     with urllib.request.urlopen(req, timeout=60) as r:
         return (r.status, r.read().decode()) if raw else (r.status, json.load(r))
@@ -122,6 +133,21 @@ def expect_error(fn, code):
         assert e.code == code, f"期望 {code}，实际 {e.code}"
         return json.loads(e.read().decode())
     raise AssertionError(f"期望 HTTP {code}，但请求成功了")
+
+
+def wait_status(want):
+    for _ in range(50):
+        if get("/health")[1]["status"] == want:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"/health 没等到 {want}: {get('/health')[1]}")
+
+
+def running(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 def main():
@@ -352,6 +378,93 @@ def main():
     assert body["choices"][0]["message"]["content"] == FAKE_OUT, body
     assert get("/health")[1]["status"] == "ok"
     print("GPU 异常自愈 ok")
+
+    # Web 页面
+    with urllib.request.urlopen(BASE + "/", timeout=30) as r:
+        assert "text/html" in r.headers["Content-Type"], r.headers
+        assert b"<title>z2e</title>" in r.read()
+    print("Web 页面 ok")
+
+    # 请求里的 model 不收绝对路径（否则能绕过 MODEL_ALLOWLIST 加载任意目录）
+    expect_error(lambda: post("/v1/chat/completions", {
+        "model": str(ROOT / "Qwen3-8B-int4-ov"),
+        "messages": [{"role": "user", "content": "x"}]}), 404)
+    # 导出只收长得像 HF repo id 的，放开允许列表也一样
+    os.environ["MODEL_ALLOWLIST"] = "*"
+    try:
+        for bad in ("../escape", "/etc/passwd", "--help", "a/b/c"):
+            expect_error(lambda: post("/admin/pull", {"model": bad}), 403)
+    finally:
+        del os.environ["MODEL_ALLOWLIST"]
+    print("绝对路径 / 非法 repo id 拒绝 ok")
+
+    # ADMIN_TOKEN
+    config.ADMIN_TOKEN = "s3cret"
+    try:
+        expect_error(lambda: get("/admin/settings"), 401)
+        expect_error(lambda: post("/admin/load", {"model": "Qwen3-8B"},
+                                  headers={"Authorization": "Bearer wrong"}), 401)
+        st, body = post("/admin/load", {"model": "Hy-MT2-7B"},
+                        headers={"Authorization": "Bearer s3cret"})
+        assert body["loaded"] == "Hy-MT2-7B-int4-ov", body
+        assert get("/health")[1]["admin_auth"] is True
+    finally:
+        config.ADMIN_TOKEN = ""
+    print("ADMIN_TOKEN 鉴权 ok")
+
+    # 设置热改：落盘、标记覆盖项、改线程数要重建 pipeline
+    def put(body):
+        return post("/admin/settings", body, method="PUT")[1]
+
+    s = get("/admin/settings")[1]
+    assert s["values"]["device"] == "CPU" and s["overridden"] == [], s
+    old_pipe = server._mgr.pipe()
+    s = put({"gen_wait_seconds": 5, "threads": 2})
+    assert s["values"]["threads"] == 2 and s["values"]["gen_wait_seconds"] == 5, s
+    assert s["overridden"] == ["gen_wait_seconds", "threads"], s
+    assert json.loads((ROOT / ".z2e-settings.json").read_text()) == {
+        "gen_wait_seconds": 5, "threads": 2}
+    assert server._mgr.pipe() is not old_pipe, "改线程数后 pipeline 没有重建"
+    expect_error(lambda: put({"serve_hours": "25:00-26:00"}), 422)
+    expect_error(lambda: put({"threads": 0}), 422)
+    expect_error(lambda: put({"no_such_key": 1}), 422)
+    # 新设置下模型装不上 -> 回滚，模型还在
+    err = expect_error(lambda: put({"device": "BAD"}), 400)
+    assert "回滚" in err["detail"], err
+    assert get("/admin/settings")[1]["values"]["device"] == "CPU"
+    assert get("/health")[1]["model"] == "Hy-MT2-7B-int4-ov"
+    print("设置热改 ok（落盘 / 校验 / 重建 pipeline / 失败回滚）")
+
+    # 服务时段：改成不含当前时刻的窗口 -> 卸载并回 503；恢复后装回
+    h = (time.localtime().tm_hour + 2) % 24
+    put({"serve_hours": f"{h:02d}:00-{(h + 1) % 24:02d}:00"})
+    wait_status("sleeping")
+    expect_error(lambda: post("/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "x"}]}), 503)
+    s = put({"serve_hours": None, "gen_wait_seconds": None, "threads": None})
+    assert s["overridden"] == [] and s["values"]["serve_hours"] == "", s
+    wait_status("ok")
+    assert get("/health")[1]["model"] == "Hy-MT2-7B-int4-ov"
+    print("服务时段热改 ok（卸载 / 503 / 装回）")
+
+    # 导出超时：连导出脚本的子进程一起杀掉，任务转 failed
+    script = ROOT / "slow-export.sh"
+    script.write_text('sleep 300 &\necho $! > "$OUT.pid"\necho started\nwait\n')
+    real_script, real_timeout = modelmgr._EXPORT_SCRIPT, config.EXPORT_TIMEOUT
+    modelmgr._EXPORT_SCRIPT, config.EXPORT_TIMEOUT = script, 1
+    try:
+        job = modelmgr.Exporter().start("org/slow")
+        for _ in range(100):
+            if job.status == "failed":
+                break
+            time.sleep(0.1)
+        assert job.status == "failed" and "超过" in job.message, (job.status, job.message)
+        pid = int(Path(job.target + ".pid").read_text())
+        time.sleep(0.2)
+        assert not running(pid), "导出超时后子进程还活着"
+    finally:
+        modelmgr._EXPORT_SCRIPT, config.EXPORT_TIMEOUT = real_script, real_timeout
+    print("导出超时清理子进程 ok")
 
     print("--- API 冒烟通过 ---")
 

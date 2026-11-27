@@ -50,7 +50,8 @@ ENV HF_HOME=/models/.hf \
     PYTHONUNBUFFERED=1
 WORKDIR /app
 
-COPY server.py modelmgr.py export_int4.sh docker-entrypoint.sh /app/
+COPY server.py modelmgr.py config.py toolcall.py export_int4.sh docker-entrypoint.sh /app/
+COPY web /app/web
 RUN chmod +x /app/docker-entrypoint.sh /app/export_int4.sh
 EXPOSE 8000
 

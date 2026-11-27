@@ -11,9 +11,11 @@ seq2seq 翻译模型（NLLB / M2M100 / Opus-MT 等）走的是另一套 API，�
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -23,9 +25,8 @@ from pathlib import Path
 
 import openvino_genai as ov_genai
 
-MODELS_ROOT = Path(os.environ.get("MODELS_ROOT", "/models"))
-WEIGHT_FORMAT = os.environ.get("WEIGHT_FORMAT", "int4")
-DEFAULT_MODEL = os.environ.get("MODEL_DIR") or os.environ.get("MODEL_ID") or ""
+import config
+from config import DEFAULT_MODEL, MODELS_ROOT, WEIGHT_FORMAT
 
 # 不设 MODEL_ALLOWLIST 时，允许 API 自动导出的模型：2B 级以下、不用签协议就能下、
 # N305（~16 GB 内存 + 32EU iGPU）上 INT4 跑得动的
@@ -74,8 +75,15 @@ def _allowlist() -> list[str] | None:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
+# HF repo id：org/name 或单段的老式名字。导出脚本会把它当目录名和命令行参数用，
+# 路径、选项样子的东西一律不收
+_REPO_ID_RE = re.compile(r"[A-Za-z0-9][\w.-]*(/[A-Za-z0-9][\w.-]*)?")
+
+
 def pull_allowed(model_id: str) -> bool:
     """这个模型允许通过 API 触发导出吗？"""
+    if not _REPO_ID_RE.fullmatch(model_id):
+        return False
     al = _allowlist()
     if al is None:
         return model_id in N305_SAFE_MODELS or (bool(DEFAULT_MODEL) and model_id == DEFAULT_MODEL)
@@ -99,9 +107,6 @@ def dir_name_for(model_id: str, weight_format: str = WEIGHT_FORMAT) -> str:
 
 
 def dir_for(model_id: str, weight_format: str = WEIGHT_FORMAT) -> Path:
-    """已经是绝对路径就原样返回，否则按 repo id 派生。"""
-    if "/" in model_id and Path(model_id).is_absolute():
-        return Path(model_id)
     return MODELS_ROOT / dir_name_for(model_id, weight_format)
 
 
@@ -130,7 +135,18 @@ class ModelEntry:
             "object": "model",
             "created": int(self.path.stat().st_mtime),
             "owned_by": (self.source or "").split("/")[0] or "local",
+            "source": self.source,
+            "size_bytes": self.size_bytes,
+            "multimodal": is_vlm(self.path),
         }
+
+
+def _read_source(path: Path) -> str | None:
+    """导出时记在 .z2e.json 里的 HF repo id；没有或读不了返回 None。"""
+    try:
+        return json.loads((path / ".z2e.json").read_text()).get("model_id")
+    except Exception:
+        return None
 
 
 # 每个带 model 字段的请求都会 resolve -> scan，短 TTL 缓存挡掉高频目录遍历，
@@ -153,40 +169,26 @@ def scan() -> dict[str, ModelEntry]:
             continue
         if not is_exported(p):
             continue
-        source = None
-        meta = p / ".z2e.json"
-        if meta.is_file():
-            try:
-                source = json.loads(meta.read_text()).get("model_id")
-            except Exception:
-                pass
         size = sum(f.stat().st_size for f in p.glob("*.bin"))
-        out[p.name] = ModelEntry(name=p.name, path=p, source=source, size_bytes=size)
+        out[p.name] = ModelEntry(name=p.name, path=p, source=_read_source(p), size_bytes=size)
     _scan_cache = (now, out)
     return out
 
 
-def resolve(model_ref: str | None) -> ModelEntry | None:
-    """把请求里的 model 字段解析成注册表条目。
+def resolve(model_ref: str | None, allow_path: bool = False) -> ModelEntry | None:
+    """把 model 引用解析成注册表条目。
 
     接受目录名（Hy-MT2-7B-int4-ov）、HF repo id（tencent/Hy-MT2-7B）、
-    以及裸名字（Hy-MT2-7B）。
+    以及裸名字（Hy-MT2-7B）。allow_path 时还接受 MODELS_ROOT 之外的绝对路径——
+    只给运维配置（MODEL_DIR）用，请求里的 model 字段不能开。
     """
     if not model_ref:
         return None
-    # 绝对路径直接用，不要求它在 MODELS_ROOT 下
     p = Path(model_ref)
     if p.is_absolute():
-        if not is_exported(p):
+        if not allow_path or not is_exported(p):
             return None
-        source = None
-        meta = p / ".z2e.json"
-        if meta.is_file():
-            try:
-                source = json.loads(meta.read_text()).get("model_id")
-            except Exception:
-                pass
-        return ModelEntry(name=p.name, path=p, source=source)
+        return ModelEntry(name=p.name, path=p, source=_read_source(p))
     reg = scan()
     if model_ref in reg:
         return reg[model_ref]
@@ -201,19 +203,17 @@ def resolve(model_ref: str | None) -> ModelEntry | None:
 
 # ---------- pipeline 生命周期 ----------
 
-def make_pipe(
-    model: str, device: str, cache: str | None
-) -> ov_genai.LLMPipeline | ov_genai.VLMPipeline:
-    cfg: dict[str, object] = {}
-    if cache:
-        Path(cache).mkdir(parents=True, exist_ok=True)
-        cfg["CACHE_DIR"] = cache
+def make_pipe(model: str) -> ov_genai.LLMPipeline | ov_genai.VLMPipeline:
+    rt = config.runtime
+    device = rt.device
+    cfg: dict[str, object] = {"PERFORMANCE_HINT": "LATENCY"}
+    if config.OV_CACHE:
+        Path(config.OV_CACHE).mkdir(parents=True, exist_ok=True)
+        cfg["CACHE_DIR"] = config.OV_CACHE
     if device.upper().startswith("CPU"):
         # N305 是 8 个物理核、无超线程，别超订
-        cfg["INFERENCE_NUM_THREADS"] = int(os.environ.get("OV_THREADS", "4"))
-        cfg["PERFORMANCE_HINT"] = "LATENCY"
+        cfg["INFERENCE_NUM_THREADS"] = rt.threads
     else:
-        cfg["PERFORMANCE_HINT"] = "LATENCY"
         # iGPU 上 INT4 权重配合动态量化激活，通常还能再快一档
         cfg["DYNAMIC_QUANTIZATION_GROUP_SIZE"] = "32"
         cfg["KV_CACHE_PRECISION"] = "u8"
@@ -228,7 +228,7 @@ def make_pipe(
     # agent 类客户端每轮都带完整历史，prompt 是前缀递增的；前缀缓存能让每轮
     # 只 prefill 新增部分。走的是 continuous-batching 后端，KV cache 常驻显存，
     # 在内存紧张的机器上可能装不下，所以默认关，OV_PREFIX_CACHING=1 打开。
-    if os.environ.get("OV_PREFIX_CACHING", "0") == "1":
+    if rt.prefix_caching:
         try:
             sched = ov_genai.SchedulerConfig()
             sched.enable_prefix_caching = True
@@ -240,6 +240,7 @@ def make_pipe(
     print(f"[load] {device} 就绪，耗时 {time.perf_counter() - t0:.1f}s", file=sys.stderr)
     return pipe
 
+
 class PipelineManager:
     """一次只驻留一个模型。N305 上也塞不下两个 7B。
 
@@ -247,9 +248,7 @@ class PipelineManager:
     并发解码只会互相拖慢。
     """
 
-    def __init__(self, device: str, cache: str | None = None):
-        self.device = device
-        self.cache = cache
+    def __init__(self):
         # lock 保护 pipeline 状态本身（可重入，同线程内 load 嵌套调用没问题）
         self.lock = threading.RLock()
         # gen_lock 是请求级互斥：调用方从"解析模型"一直持有到"生成结束"，
@@ -283,11 +282,10 @@ class PipelineManager:
         with self.lock:
             if self._entry is not None and self._entry.path == entry.path:
                 return
-            # 先释放旧的，别让两个模型同时占内存
-            self._pipe = None
-            self._entry = None
+            # 先释放旧的，别让两个模型同时占内存；新的装不上就停在"没有模型"
+            self.unload()
             t0 = time.perf_counter()
-            self._pipe = make_pipe(str(entry.path), self.device, self.cache)
+            self._pipe = make_pipe(str(entry.path))
             self._load_seconds = time.perf_counter() - t0
             self._entry = entry
             self._is_vlm = is_vlm(entry.path)
@@ -321,6 +319,9 @@ class ExportJob:
     target: str = ""
 
 
+_EXPORT_SCRIPT = Path(__file__).with_name("export_int4.sh")
+
+
 class Exporter:
     """一次跑一个导出任务，状态可查。导出很慢（7B 要 30-60 分钟），
     所以是后台任务 + 轮询状态，不是同步 HTTP 请求。"""
@@ -332,11 +333,9 @@ class Exporter:
 
     @staticmethod
     def available() -> bool:
-        if not Path("/app/export_int4.sh").is_file() and not Path("export_int4.sh").is_file():
-            return False
+        # 只探测不 import：optimum.intel 会把 torch 整个拖进服务进程
         try:
-            import optimum.intel  # noqa: F401
-            return True
+            return _EXPORT_SCRIPT.is_file() and importlib.util.find_spec("optimum.intel") is not None
         except Exception:
             return False
 
@@ -357,19 +356,21 @@ class Exporter:
 
     def _run(self, job: ExportJob) -> None:
         job.status = "running"
-        script = "/app/export_int4.sh" if Path("/app/export_int4.sh").is_file() else "export_int4.sh"
         env = {**os.environ, "MODEL_ID": job.model_id, "OUT": job.target}
-        timeout = int(os.environ.get("EXPORT_TIMEOUT", "21600"))
+        timeout = config.EXPORT_TIMEOUT
         killed = threading.Event()
         try:
             # 导出要跑几十分钟，输出透传到本进程 stdout：进度和失败详情都在容器
             # 日志里（docker/podman logs，或宿主机 journalctl）。按块转发而不是
             # 按行：HF 下载进度条用 \r 刷新，按行读会攒很久才吐
+            # 独立进程组：超时要连 optimum-cli 子进程一起杀，只杀 bash 的话子进程
+            # 还攥着管道接着跑，下面的读循环也退不出来
             p = subprocess.Popen(
-                ["bash", script], env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                ["bash", str(_EXPORT_SCRIPT)], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
             )
-            timer = threading.Timer(timeout, lambda: (killed.set(), p.kill()))
+            timer = threading.Timer(
+                timeout, lambda: (killed.set(), os.killpg(p.pid, signal.SIGKILL)))
             timer.start()
             try:
                 while chunk := p.stdout.read1(65536):
@@ -379,9 +380,8 @@ class Exporter:
             finally:
                 timer.cancel()
             if rc == 0 and is_exported(Path(job.target)):
-                Path(job.target, ".z2e.json").write_text(
-                    json.dumps({"model_id": job.model_id, "weight_format": WEIGHT_FORMAT})
-                )
+                global _scan_cache
+                _scan_cache = None
                 job.status = "done"
             elif killed.is_set():
                 job.status = "failed"

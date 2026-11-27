@@ -5,159 +5,156 @@ decoder-only 因果语言模型（LLMPipeline）和多模态 VLM（VLMPipeline�
 Qwen-VL / Qwen3.5 系）都能跑。VLM 模型支持 OpenAI 多模态消息格式：content
 分段数组里的 image_url（data: base64 或 http/https）会解码成图片喂给模型。
 请求里的 model 字段可以触发运行时切换——一次只驻留一个模型。
-消息原样过 chat template，怎么用模型由客户端决定；唯一的例外是 tools——
-函数签名以 Hermes/Qwen 风格注入 system prompt，输出解析回标准 tool_calls。
+消息原样过 chat template，怎么用模型由客户端决定；唯一的例外是 tools，
+见 toolcall.py。
 
+  GET  /                      Web 页面：翻译、模型管理、设置
   POST /v1/chat/completions   OpenAI 兼容，支持 stream=true（SSE）和 tools
   GET  /v1/models             列出 /models 下已导出的模型
   POST /admin/load            显式预热某个模型
-  POST /admin/pull            后台导出一个 HF 模型（需要 :export 镜像）
+  POST /admin/pull            后台导出一个 HF 模型
   GET  /admin/pull            查导出进度
+  GET  /admin/settings        查看可热改的设置
+  PUT  /admin/settings        热改设置
   GET  /health                当前加载的模型、设备
   GET  /docs, /openapi.json   自动生成的 OpenAPI 文档
 
-环境变量: MODEL_ID / MODELS_ROOT / OV_DEVICE / OV_CACHE / OV_THREADS / WEIGHT_FORMAT
-          OV_PREFIX_CACHING=1 开前缀缓存 / GEN_WAIT_SECONDS 排队上限
-          SERVE_HOURS 只在时段内驻留模型（如 09:00-18:00），时段外卸载还内存
-          ADMIN_TOKEN 设了之后 /admin/* 要带 Authorization: Bearer <token>
-          MODEL_ALLOWLIST 限制能切/能自动导出的模型（不设=本地随便切+N305 内置清单）
+环境变量见 config.py 和 README。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import io
 import json
 import os
 import queue
-import re
 import sys
 import threading
 import time
 import urllib.request
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any, Iterator, Literal
 
 import openvino_genai as ov_genai
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+import config
 import modelmgr
+import toolcall
 
-DEVICE = os.environ.get("OV_DEVICE", "GPU")
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
-# 所有生成共用一把锁，忙的时候请求最多排这么久，超了直接 503 让客户端重试
-GEN_WAIT_SECONDS = float(os.environ.get("GEN_WAIT_SECONDS", "300"))
-# 只在这个时段驻留模型（本地时间，"HH:MM-HH:MM"，支持跨零点如 "22:00-06:00"）。
-# 时段外卸载模型把内存还给宿主机，请求回 503；空 = 全天服务
-SERVE_HOURS = os.environ.get("SERVE_HOURS", "")
-
-_mgr = modelmgr.PipelineManager(DEVICE, os.environ.get("OV_CACHE"))
+_mgr = modelmgr.PipelineManager()
 _exporter = modelmgr.Exporter()
 
 # 旧版 openvino_genai 没有 CANCEL（丢弃已生成内容），退回 STOP
 _CANCEL = getattr(ov_genai.StreamingStatus, "CANCEL", ov_genai.StreamingStatus.STOP)
 
 
-def _parse_serve_hours(spec: str) -> tuple[int, int] | None:
-    """"HH:MM-HH:MM" -> (起, 止) 分钟数；空返回 None（全天服务）。"""
-    if not spec.strip():
-        return None
+# 等生成锁的请求各占一个线程池线程（anyio 默认 40 个）；占满之后连正在生成的
+# 流式响应都拿不到线程往外吐分片。排队数封顶，多出来的直接 503
+_MAX_QUEUED = 32
+_queue_slots = threading.BoundedSemaphore(_MAX_QUEUED)
 
-    def minutes(s: str) -> int:
-        h, _, m = s.strip().partition(":")
-        v = int(h) * 60 + int(m or 0)
-        if not 0 <= v < 24 * 60:
-            raise ValueError(s)
-        return v
-
-    try:
-        a, _, b = spec.partition("-")
-        start, end = minutes(a), minutes(b)
-    except ValueError:
-        raise SystemExit(f"SERVE_HOURS 格式不对: {spec!r}，应为 HH:MM-HH:MM")
-    if start == end:
-        raise SystemExit(f"SERVE_HOURS 起止相同: {spec!r}；全天服务请留空")
-    return start, end
+_WEB_INDEX = Path(__file__).with_name("web") / "index.html"
 
 
-_SERVE_WINDOW = _parse_serve_hours(SERVE_HOURS)
+def _log(tag: str, msg: str) -> None:
+    print(f"[{tag}] {msg}", file=sys.stderr)
+
+
+def _now_minutes() -> int:
+    t = time.localtime()
+    return t.tm_hour * 60 + t.tm_min
 
 
 def _serving_now() -> bool:
-    if _SERVE_WINDOW is None:
+    window = config.runtime.serve_window
+    if window is None:
         return True
-    start, end = _SERVE_WINDOW
-    t = time.localtime()
-    cur = t.tm_hour * 60 + t.tm_min
+    start, end = window
+    cur = _now_minutes()
     if start < end:
         return start <= cur < end
     return cur >= start or cur < end  # 跨零点
 
 
 def _seconds_until_open() -> int:
-    start, _ = _SERVE_WINDOW
-    t = time.localtime()
-    cur = t.tm_hour * 60 + t.tm_min
-    return max(((start - cur) % (24 * 60)) * 60, 60)
+    window = config.runtime.serve_window
+    if window is None:
+        return 60
+    return max(((window[0] - _now_minutes()) % (24 * 60)) * 60, 60)
 
 
 # 时段外被卸载的模型，等窗口再开时装回这一个
 _resume_entry: modelmgr.ModelEntry | None = None
+# 设置改了之后叫醒 watcher 立刻对一次时段，不用等下一分钟
+_wake = asyncio.Event()
+
+
+def _apply_serve_hours() -> None:
+    """时段外卸载模型，回到时段内装回。拿着生成锁做：等正在跑的请求结束，
+    也不和请求触发的模型切换交错。"""
+    global _resume_entry
+    with _mgr.gen_lock:
+        if not _serving_now():
+            if _mgr.current is not None:
+                _resume_entry = _mgr.current
+                _mgr.unload()
+                _log("serve-hours", f"时段外（{config.runtime.serve_hours}），"
+                                    f"已卸载 {_resume_entry.name}")
+        elif _mgr.current is None and _resume_entry is not None:
+            _log("serve-hours", f"进入服务时段，装回 {_resume_entry.name}")
+            _mgr.load(_resume_entry)
 
 
 async def _serve_hours_watcher() -> None:
-    global _resume_entry
     while True:
-        await asyncio.sleep(60)
         try:
-            if not _serving_now() and _mgr.current is not None:
-                # 拿生成锁，等正在跑的请求结束再卸，别把人家生成到一半掐了
-                await asyncio.to_thread(_mgr.gen_lock.acquire)
-                try:
-                    if not _serving_now() and _mgr.current is not None:
-                        _resume_entry = _mgr.current
-                        _mgr.unload()
-                        print(f"[serve-hours] 时段外（SERVE_HOURS={SERVE_HOURS}），"
-                              f"已卸载 {_resume_entry.name}", file=sys.stderr)
-                finally:
-                    _mgr.gen_lock.release()
-            elif _serving_now() and _mgr.current is None and _resume_entry is not None:
-                print(f"[serve-hours] 进入服务时段，装回 {_resume_entry.name}",
-                      file=sys.stderr)
-                await asyncio.to_thread(_mgr.load, _resume_entry)
+            await asyncio.wait_for(_wake.wait(), 60)
+        except TimeoutError:
+            pass
+        _wake.clear()
+        serving = _serving_now()
+        if serving == (_mgr.current is not None) or (serving and _resume_entry is None):
+            continue
+        try:
+            await asyncio.to_thread(_apply_serve_hours)
         except Exception as e:
-            print(f"[serve-hours] 出错: {e}", file=sys.stderr)
+            _log("serve-hours", f"出错: {e}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _resume_entry
     # 启动时预热：上次用的 -> MODEL_DIR/MODEL_ID -> MODEL_ALLOWLIST 第一个 ->
-    # N305_SAFE_MODELS 第一个；都没导出就先不加载，等请求指定或调 /admin/pull
-    entry = None
-    for ref in modelmgr.default_candidates():
-        entry = modelmgr.resolve(ref)
-        if entry is not None:
-            break
-    if entry is None:
-        reg = modelmgr.scan()
-        entry = next(iter(reg.values()), None)
+    # N305_SAFE_MODELS 第一个 -> 随便一个已导出的；都没有就先不加载
+    entry = next(
+        (e for ref in modelmgr.default_candidates()
+         if (e := modelmgr.resolve(ref, allow_path=True)) is not None),
+        None,
+    ) or next(iter(modelmgr.scan().values()), None)
     _resume_entry = entry
     if entry is not None and _serving_now():
-        await asyncio.to_thread(_mgr.load, entry)
-    watcher = asyncio.create_task(_serve_hours_watcher()) if _SERVE_WINDOW else None
+        try:
+            await asyncio.to_thread(_mgr.load, entry)
+        except Exception as e:
+            # 不带模型也要起来：换设备、换模型都得靠 API / Web 页面
+            _resume_entry = None
+            _log("startup", f"加载 {entry.name} 失败，先不带模型启动: {e}")
+    watcher = asyncio.create_task(_serve_hours_watcher())
     yield
-    if watcher is not None:
-        watcher.cancel()
+    watcher.cancel()
     _mgr.unload()
 
 
 app = FastAPI(
     title="z2e — Zero to Endpoint",
-    version="2.1.0",
+    version="2.2.0",
     description="decoder-only 因果语言模型 / 多模态 VLM 服务，INT4 权重，跑在 Intel iGPU / CPU 上。",
     lifespan=lifespan,
 )
@@ -233,7 +230,7 @@ class ChatCompletionRequest(BaseModel):
     stop: str | list[str] | None = Field(default=None, description="停止序列，命中即停且不进输出")
     stream: bool = False
     stream_options: StreamOptions | None = None
-    repetition_penalty: float = 1.05
+    repetition_penalty: float = Field(default=1.05, gt=0.0)
     tools: list[ToolDef] | None = None
     tool_choice: str | dict[str, Any] | None = Field(
         default=None, description='"auto"（默认）/ "none" / "required" / {"function":{"name":...}}')
@@ -241,6 +238,10 @@ class ChatCompletionRequest(BaseModel):
     @property
     def effective_max_tokens(self) -> int:
         return self.max_completion_tokens or self.max_tokens or 2048
+
+    @property
+    def tools_enabled(self) -> bool:
+        return bool(self.tools) and self.tool_choice != "none"
 
 
 class HealthResponse(BaseModel):
@@ -253,6 +254,7 @@ class HealthResponse(BaseModel):
     load_seconds: float
     serve_hours: str = ""      # SERVE_HOURS 原样；空 = 全天服务
     serving: bool = True       # 当前是否在服务时段内
+    admin_auth: bool = False   # /admin/* 是否要带 token
 
 
 class LoadRequest(BaseModel):
@@ -266,17 +268,39 @@ class PullRequest(BaseModel):
 # ---------- 内部工具 ----------
 
 def _require_admin(authorization: str | None = Header(default=None)):
-    if ADMIN_TOKEN and authorization != f"Bearer {ADMIN_TOKEN}":
+    if config.ADMIN_TOKEN and not hmac.compare_digest(
+            (authorization or "").encode(), f"Bearer {config.ADMIN_TOKEN}".encode()):
         raise HTTPException(401, "需要 Authorization: Bearer $ADMIN_TOKEN")
 
 
 def _acquire_gen_lock() -> None:
-    """拿生成锁，排队超时给 503 而不是无限悬着。"""
-    if not _mgr.gen_lock.acquire(timeout=GEN_WAIT_SECONDS):
-        raise HTTPException(
-            503, f"服务正忙，排队超过 {GEN_WAIT_SECONDS:.0f}s，稍后重试",
-            headers={"Retry-After": "5"},
-        )
+    """拿生成锁。排队满了或等超时给 503，不无限悬着。"""
+    busy = HTTPException(503, "服务正忙，稍后重试", headers={"Retry-After": "5"})
+    if not _queue_slots.acquire(blocking=False):
+        raise busy
+    try:
+        if not _mgr.gen_lock.acquire(timeout=config.runtime.gen_wait_seconds):
+            raise busy
+    finally:
+        _queue_slots.release()
+
+
+@contextmanager
+def _gen_slot() -> Iterator[None]:
+    _acquire_gen_lock()
+    try:
+        yield
+    finally:
+        _mgr.gen_lock.release()
+
+
+def _load(entry: modelmgr.ModelEntry) -> None:
+    """调用方必须已持有 _mgr.gen_lock。已经是当前模型时是空操作。"""
+    try:
+        _mgr.load(entry)
+    except Exception as e:
+        _log("load", f"{entry.name} 加载失败: {e}")
+        raise HTTPException(500, f"模型 {entry.name!r} 加载失败: {e}")
 
 
 def _need(model_ref: str | None) -> modelmgr.ModelEntry:
@@ -287,7 +311,7 @@ def _need(model_ref: str | None) -> modelmgr.ModelEntry:
     """
     if not _serving_now():
         raise HTTPException(
-            503, f"当前不在服务时段（SERVE_HOURS={SERVE_HOURS}），模型已卸载",
+            503, f"当前不在服务时段（{config.runtime.serve_hours}），模型已卸载",
             headers={"Retry-After": str(_seconds_until_open())},
         )
     if model_ref:
@@ -296,7 +320,7 @@ def _need(model_ref: str | None) -> modelmgr.ModelEntry:
             _auto_pull_or_raise(model_ref)
         if not modelmgr.serve_allowed(entry):
             raise HTTPException(403, f"模型 {entry.name!r} 不在 MODEL_ALLOWLIST 里")
-        _mgr.load(entry)          # 已经是当前模型时是空操作
+        _load(entry)
         return entry
     if _mgr.current is None:
         raise HTTPException(503, "还没有加载任何模型，先调 POST /admin/load 或在请求里给 model")
@@ -331,90 +355,24 @@ def _auto_pull_or_raise(model_ref: str) -> None:
     )
 
 
-def _gen_config(max_tokens: int, temperature: float, top_p: float, rp: float,
-                stop: str | list[str] | None = None, top_k: int | None = None):
+def _gen_config(req: ChatCompletionRequest):
     cfg = ov_genai.GenerationConfig()
     # prompt 在 _apply_template 里已经过了 chat template，别让 pipeline 再包一层
     # （新版 GenerationConfig 默认 apply_chat_template=True，VLMPipeline 尤其会踩）
     if hasattr(cfg, "apply_chat_template"):
         cfg.apply_chat_template = False
-    cfg.max_new_tokens = max_tokens
-    cfg.repetition_penalty = rp
-    if stop:
-        cfg.stop_strings = {stop} if isinstance(stop, str) else set(stop)
+    cfg.max_new_tokens = req.effective_max_tokens
+    cfg.repetition_penalty = req.repetition_penalty
+    if req.stop:
+        cfg.stop_strings = {req.stop} if isinstance(req.stop, str) else set(req.stop)
         cfg.include_stop_str_in_output = False
-    if temperature > 0:
-        cfg.do_sample = True
-        cfg.temperature = temperature
-        cfg.top_p = top_p
-        if top_k is not None:
-            cfg.top_k = top_k
-    else:
-        cfg.do_sample = False
+    cfg.do_sample = req.temperature > 0
+    if cfg.do_sample:
+        cfg.temperature = req.temperature
+        cfg.top_p = req.top_p
+        if req.top_k is not None:
+            cfg.top_k = req.top_k
     return cfg
-
-
-# ---------- tools 协议 ----------
-#
-# ov_genai 的 apply_chat_template 不收 tools 参数，所以走文本层：函数签名以
-# Hermes/Qwen 风格注入 system prompt，模型输出里的 <tool_call>{...}</tool_call>
-# 解析回标准 tool_calls。这要求模型本身按这个格式训练过（Qwen / Hermes 系都是）；
-# 没练过工具调用的模型（比如纯翻译模型）给了 tools 也不会用。
-
-_TC_OPEN, _TC_CLOSE = "<tool_call>", "</tool_call>"
-_TC_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-
-
-def _tools_enabled(req: ChatCompletionRequest) -> bool:
-    return bool(req.tools) and req.tool_choice != "none"
-
-
-def _tools_system_text(req: ChatCompletionRequest) -> str:
-    sigs = "\n".join(
-        json.dumps(t.model_dump(exclude_none=True), ensure_ascii=False) for t in req.tools or [])
-    txt = (
-        "# Tools\n\n"
-        "You may call one or more functions to assist with the user query.\n\n"
-        "You are provided with function signatures within <tools></tools> XML tags:\n"
-        f"<tools>\n{sigs}\n</tools>\n\n"
-        "For each function call, return a json object with function name and arguments "
-        "within <tool_call></tool_call> XML tags:\n"
-        '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
-    )
-    if req.tool_choice == "required":
-        txt += "\n\nYou must call at least one function before responding."
-    elif isinstance(req.tool_choice, dict):
-        name = (req.tool_choice.get("function") or {}).get("name")
-        if name:
-            txt += f"\n\nYou must call the function {name!r}."
-    return txt
-
-
-def _make_call(raw: str) -> dict[str, Any] | None:
-    try:
-        d = json.loads(raw)
-        name = d["name"]
-    except Exception:
-        return None
-    args = d.get("arguments", {})
-    if not isinstance(args, str):
-        args = json.dumps(args, ensure_ascii=False)
-    return {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
-            "function": {"name": name, "arguments": args}}
-
-
-def _parse_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """把正文里的 <tool_call> 块摘出来。解析不了的块原样留在正文里。"""
-    calls: list[dict[str, Any]] = []
-
-    def repl(m: re.Match) -> str:
-        c = _make_call(m.group(1))
-        if c is None:
-            return m.group(0)
-        calls.append(c)
-        return ""
-
-    return _TC_RE.sub(repl, text).strip(), calls
 
 
 def _render_messages(req: ChatCompletionRequest) -> tuple[list[dict[str, str]], list[str]]:
@@ -440,30 +398,16 @@ def _render_messages(req: ChatCompletionRequest) -> tuple[list[dict[str, str]], 
                 image_urls.append(url)
         else:
             content = content.replace(_IMG_MARK, "")
-        m = m.model_copy(update={"content": content})
         if m.role == "assistant" and m.tool_calls:
-            blocks = []
-            for c in m.tool_calls:
-                fn = c.get("function", {})
-                args = fn.get("arguments", "{}")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except Exception:
-                        pass
-                blocks.append(
-                    "<tool_call>\n"
-                    + json.dumps({"name": fn.get("name"), "arguments": args}, ensure_ascii=False)
-                    + "\n</tool_call>")
-            content = "\n".join(([m.content] if m.content else []) + blocks)
-            msgs.append({"role": "assistant", "content": content})
+            blocks = ([content] if content else []) + toolcall.render_calls(m.tool_calls)
+            msgs.append({"role": "assistant", "content": "\n".join(blocks)})
         elif m.role == "tool":
-            msgs.append({"role": "user",
-                         "content": f"<tool_response>\n{m.content}\n</tool_response>"})
+            msgs.append({"role": "user", "content": toolcall.render_response(content)})
         else:
-            msgs.append({"role": m.role, "content": m.content})
-    if _tools_enabled(req):
-        sys_txt = _tools_system_text(req)
+            msgs.append({"role": m.role, "content": content})
+    if req.tools_enabled:
+        sys_txt = toolcall.system_text(
+            [t.model_dump(exclude_none=True) for t in req.tools or []], req.tool_choice)
         if msgs and msgs[0]["role"] == "system":
             msgs[0]["content"] += "\n\n" + sys_txt
         else:
@@ -472,10 +416,6 @@ def _render_messages(req: ChatCompletionRequest) -> tuple[list[dict[str, str]], 
 
 
 # ---------- 图片输入 ----------
-
-IMAGE_MAX_BYTES = int(os.environ.get("IMAGE_MAX_BYTES", str(20 * 1024 * 1024)))
-IMAGE_FETCH_TIMEOUT = float(os.environ.get("IMAGE_FETCH_TIMEOUT", "15"))
-
 
 def _decode_image(url: str):
     """data: base64 或 http/https 的图片 -> ov.Tensor（HWC uint8 RGB）。
@@ -490,16 +430,16 @@ def _decode_image(url: str):
     elif url.startswith(("http://", "https://")):
         try:
             r = urllib.request.Request(url, headers={"User-Agent": "z2e"})
-            with urllib.request.urlopen(r, timeout=IMAGE_FETCH_TIMEOUT) as resp:
-                raw = resp.read(IMAGE_MAX_BYTES + 1)
+            with urllib.request.urlopen(r, timeout=config.IMAGE_FETCH_TIMEOUT) as resp:
+                raw = resp.read(config.IMAGE_MAX_BYTES + 1)
         except HTTPException:
             raise
         except Exception as e:
             raise HTTPException(400, f"图片下载失败 {url!r}: {e}")
     else:
         raise HTTPException(400, f"不支持的图片来源 {url[:64]!r}，只认 data: base64 和 http/https")
-    if len(raw) > IMAGE_MAX_BYTES:
-        raise HTTPException(400, f"图片超过 {IMAGE_MAX_BYTES} 字节上限")
+    if len(raw) > config.IMAGE_MAX_BYTES:
+        raise HTTPException(400, f"图片超过 {config.IMAGE_MAX_BYTES} 字节上限")
     try:
         import numpy as np
         import openvino as ov
@@ -512,91 +452,22 @@ def _decode_image(url: str):
         raise HTTPException(400, f"图片解码失败: {e}")
 
 
-def _load_images(urls: list[str]) -> list:
-    """_render_messages 只在当前模型是 VLM 时才会收集 url，这里只管解码。"""
-    return [_decode_image(u) for u in urls]
-
-
-def _stream_events(pieces: Iterator[str], parse_tools: bool) -> Iterator[tuple[str, Any]]:
-    """把原始分片流变成 ("content", str) 事件流，结尾一条 ("tool_calls", list)。
-
-    开着 tools 时要缓冲可能是 <tool_call> 标签开头的尾巴，避免把半个标签
-    当正文吐给客户端；标签内的内容攒完整了再解析。
-    """
-    if not parse_tools:
-        for p in pieces:
-            yield "content", p
-        yield "tool_calls", []
-        return
-
-    buf, in_call = "", False
-    calls: list[dict[str, Any]] = []
-    for p in pieces:
-        buf += p
-        while True:
-            if in_call:
-                i = buf.find(_TC_CLOSE)
-                if i < 0:
-                    break
-                c = _make_call(buf[:i].strip())
-                if c:
-                    calls.append(c)
-                buf = buf[i + len(_TC_CLOSE):]
-                in_call = False
-            else:
-                i = buf.find(_TC_OPEN)
-                if i >= 0:
-                    if buf[:i]:
-                        yield "content", buf[:i]
-                    buf = buf[i + len(_TC_OPEN):]
-                    in_call = True
-                    continue
-                # 留下可能是标签前缀的尾巴，其余的放行
-                keep = 0
-                for k in range(min(len(buf), len(_TC_OPEN) - 1), 0, -1):
-                    if buf.endswith(_TC_OPEN[:k]):
-                        keep = k
-                        break
-                if keep < len(buf):
-                    yield "content", buf[:len(buf) - keep]
-                buf = buf[len(buf) - keep:]
-                break
-    if in_call:
-        # 没闭合就到头了（多半是打满 max_tokens），能解析就收下
-        c = _make_call(buf.strip())
-        if c:
-            calls.append(c)
-    elif buf:
-        yield "content", buf
-    yield "tool_calls", calls
-
-
 def _apply_template(messages: list[dict[str, str]]) -> str:
     try:
         return _mgr.pipe().get_tokenizer().apply_chat_template(messages, True)
-    except Exception:
-        # 模型没带 chat template 就退化成拼接
+    except Exception as e:
+        _log("template", f"chat template 用不了（{e}），退化成拼接")
         return "\n".join(m["content"] for m in messages)
 
 
 def _token_counts(res) -> tuple[int, int]:
-    """(completion_tokens, prompt_tokens)，拿不到就 0。"""
-    n_out = n_in = 0
-    try:
-        n_out = res.perf_metrics.get_num_generated_tokens()
-    except Exception:
-        pass
-    try:
-        n_in = res.perf_metrics.get_num_input_tokens()
-    except Exception:
-        pass
-    return n_out, n_in
+    """(completion_tokens, prompt_tokens)"""
+    pm = res.perf_metrics
+    return pm.get_num_generated_tokens(), pm.get_num_input_tokens()
 
 
-def _res_text(res) -> str:
-    """DecodedResults / VLMDecodedResults 都有 texts；stub 之类没有的退回 str()。"""
-    texts = getattr(res, "texts", None)
-    return texts[0] if texts else str(res)
+def _usage(n_out: int, n_in: int) -> dict[str, int]:
+    return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out}
 
 
 def _recover_gpu(e: BaseException) -> None:
@@ -604,78 +475,103 @@ def _recover_gpu(e: BaseException) -> None:
     后续请求会一直 500。调用方必须已持有 _mgr.gen_lock。"""
     if not (isinstance(e, RuntimeError) and ("[GPU]" in str(e) or "CL_" in str(e))):
         return
-    print(f"[recover] GPU 异常，重建 pipeline: {e}", file=sys.stderr)
+    _log("recover", f"GPU 异常，重建 pipeline: {e}")
     try:
         _mgr.reload()
     except Exception as le:
-        print(f"[recover] 重建失败，模型已卸载: {le}", file=sys.stderr)
+        _log("recover", f"重建失败，模型已卸载: {le}")
+
+
+def _run_pipe(prompt: str, cfg, images: list, streamer=None):
+    """返回 DecodedResults / VLMDecodedResults（都有 texts 和 perf_metrics）。"""
+    kwargs: dict[str, Any] = {"generation_config": cfg}
+    if images:
+        kwargs["images"] = images
+    if streamer is not None:
+        kwargs["streamer"] = streamer
+    # LLMPipeline 收 str 只回裸字符串，拿不到 token 统计；收 list 才回 DecodedResults
+    return _mgr.pipe().generate(prompt if _mgr.is_vlm else [prompt], **kwargs)
 
 
 def _generate(prompt: str, cfg, images: list) -> tuple[str, int, int]:
     """调用方必须已持有 _mgr.gen_lock。返回 (文本, completion_tokens, prompt_tokens)。"""
     try:
-        if images:
-            res = _mgr.pipe().generate(prompt, images=images, generation_config=cfg)
-        else:
-            res = _mgr.pipe().generate(prompt, generation_config=cfg)
+        res = _run_pipe(prompt, cfg, images)
     except RuntimeError as e:
         _recover_gpu(e)
         raise
-    n_out, n_in = _token_counts(res)
-    return _res_text(res), n_out, n_in
+    return res.texts[0], *_token_counts(res)
 
 
-def _generate_stream(prompt: str, cfg, stats: dict[str, int], images: list) -> Iterator[str]:
-    """在后台线程跑 generate，把 streamer 回调的分片透过队列吐出来。
+class _Stream:
+    """在工作线程里跑流式 generate，分片经队列交给响应生成器。
 
-    调用方必须已持有 _mgr.gen_lock（工作线程不再自己去拿，否则跨线程会死锁）。
-    生成器被关掉（客户端断连）时让回调返回 CANCEL 叫停 pipeline，并等工作线程
-    真正退出——否则孤儿线程还占着 pipeline，放锁后下一个请求就并发进来了。
-    结束后 stats 里有 tokens / prompt_tokens。
+    调用方必须已持有 _mgr.gen_lock，构造成功后锁归工作线程，generate 一结束
+    （正常、出错、被 cancel() 叫停）就由它释放。锁不能挂在响应生成器的 finally 上：
+    客户端断连后 Starlette 只是不再迭代它，并不会关它。
     """
-    q: queue.Queue[str | None | BaseException] = queue.Queue()
-    cancelled = threading.Event()
 
-    def cb(chunk: str):
-        if cancelled.is_set():
+    def __init__(self, prompt: str, cfg, images: list):
+        self.completion_tokens = self.prompt_tokens = 0
+        self._q: queue.Queue[str | None | BaseException] = queue.Queue()
+        self._cancelled = threading.Event()
+        threading.Thread(target=self._work, args=(prompt, cfg, images), daemon=True).start()
+
+    def cancel(self) -> None:
+        """叫停生成，在下一个 token 生效。"""
+        self._cancelled.set()
+
+    def _on_chunk(self, chunk: str):
+        if self._cancelled.is_set():
             return _CANCEL
-        q.put(chunk)
+        self._q.put(chunk)
         return ov_genai.StreamingStatus.RUNNING
 
-    def work():
+    def _work(self, prompt: str, cfg, images: list) -> None:
         try:
-            if images:
-                res = _mgr.pipe().generate(
-                    prompt, images=images, generation_config=cfg, streamer=cb)
-            else:
-                res = _mgr.pipe().generate(prompt, generation_config=cfg, streamer=cb)
-            stats["tokens"], stats["prompt_tokens"] = _token_counts(res)
-        except BaseException as e:  # 把异常带回主线程，别让请求悬住
-            q.put(e)
+            res = _run_pipe(prompt, cfg, images, self._on_chunk)
+            self.completion_tokens, self.prompt_tokens = _token_counts(res)
+        except BaseException as e:
+            _recover_gpu(e)
+            self._q.put(e)
         finally:
-            q.put(None)
+            _mgr.gen_lock.release()
+            self._q.put(None)
 
-    t = threading.Thread(target=work, daemon=True)
-    t.start()
-    try:
-        while True:
-            item = q.get()
-            if item is None:
-                return
+    def __iter__(self) -> Iterator[str]:
+        while (item := self._q.get()) is not None:
             if isinstance(item, BaseException):
-                _recover_gpu(item)
                 raise item
             yield item
-    finally:
-        cancelled.set()
-        # CANCEL 在下一个 token 生效；pipeline 真挂死的话服务本来也没法继续
-        t.join()
+
+
+class _StreamResponse(StreamingResponse):
+    """响应结束时叫停生成——不管是发完了、客户端断连还是任务被取消。"""
+
+    def __init__(self, content: Iterator[str], stream: _Stream):
+        super().__init__(content, media_type="text/event-stream",
+                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        self._stream = stream
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stream.cancel()
 
 
 # ---------- 端点 ----------
 
+@app.get("/", include_in_schema=False)
+async def web_index():
+    return FileResponse(_WEB_INDEX, headers={"Cache-Control": "no-cache"})
+
+
+# 不等生成锁的轻量端点都是 async：直接在事件循环里答，线程池被排队的生成请求
+# 占满时探活也不受影响
+
 @app.get("/health", response_model=HealthResponse, tags=["ops"])
-def health():
+async def health():
     cur = _mgr.current
     serving = _serving_now()
     if cur is not None:
@@ -688,36 +584,33 @@ def health():
         status=status,
         model=cur.name if cur else None,
         multimodal=_mgr.is_vlm,
-        device=DEVICE,
-        models_root=str(modelmgr.MODELS_ROOT),
+        device=config.runtime.device,
+        models_root=str(config.MODELS_ROOT),
         available=sorted(modelmgr.scan()),
         load_seconds=round(_mgr.load_seconds, 2),
-        serve_hours=SERVE_HOURS,
+        serve_hours=config.runtime.serve_hours,
         serving=serving,
+        admin_auth=bool(config.ADMIN_TOKEN),
     )
 
 
 @app.get("/v1/models", tags=["openai"])
-def list_models():
+async def list_models():
     return {"object": "list", "data": [e.as_openai() for e in modelmgr.scan().values()]}
 
 
 @app.post("/admin/load", tags=["admin"], dependencies=[Depends(_require_admin)])
 def load_model(req: LoadRequest):
-    _acquire_gen_lock()
-    try:
+    with _gen_slot():
         entry = _need(req.model)
-    finally:
-        _mgr.gen_lock.release()
-    return {"loaded": entry.name, "device": DEVICE, "load_seconds": round(_mgr.load_seconds, 2)}
+    return {"loaded": entry.name, "device": config.runtime.device,
+            "load_seconds": round(_mgr.load_seconds, 2)}
 
 
 @app.post("/admin/pull", tags=["admin"], dependencies=[Depends(_require_admin)])
 def pull_model(req: PullRequest):
     if not modelmgr.Exporter.available():
-        raise HTTPException(
-            501, "当前镜像没有导出依赖（torch/optimum/nncf），用 ghcr.io/dream10201/z2e:export"
-        )
+        raise HTTPException(501, "当前环境没有导出依赖（torch/optimum/nncf）")
     if not modelmgr.pull_allowed(req.model):
         raise HTTPException(
             403, f"模型 {req.model!r} 不在允许导出的列表里，用 MODEL_ALLOWLIST 配置")
@@ -732,7 +625,7 @@ def pull_model(req: PullRequest):
 
 
 @app.get("/admin/pull", tags=["admin"], dependencies=[Depends(_require_admin)])
-def pull_status():
+async def pull_status():
     job = _exporter.job
     if job is None:
         return {"status": "idle", "export_available": modelmgr.Exporter.available()}
@@ -746,125 +639,151 @@ def pull_status():
     }
 
 
+def _settings_view() -> dict[str, Any]:
+    return {
+        "values": config.runtime.model_dump(),
+        "overridden": sorted(config.overrides),
+        "readonly": {
+            "models_root": str(config.MODELS_ROOT),
+            "weight_format": config.WEIGHT_FORMAT,
+            "model_allowlist": os.environ.get("MODEL_ALLOWLIST", ""),
+            "pullable": modelmgr.N305_SAFE_MODELS,
+            "export_available": modelmgr.Exporter.available(),
+        },
+    }
+
+
+@app.get("/admin/settings", tags=["admin"], dependencies=[Depends(_require_admin)])
+async def get_settings():
+    return _settings_view()
+
+
+def _apply_settings(patch: dict[str, Any]) -> None:
+    restore = {k: config.overrides.get(k) for k in patch}
+    try:
+        changed = config.update(patch)
+    except ValidationError as e:
+        raise HTTPException(422, "；".join(
+            f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()))
+    except OSError as e:
+        raise HTTPException(500, f"设置写不进 {config.MODELS_ROOT}: {e}")
+    if not changed & config.PIPELINE_KEYS:
+        return
+    with _gen_slot():
+        entry = _mgr.current
+        if entry is None:
+            return
+        try:
+            _mgr.reload()
+        except Exception as e:
+            _log("settings", f"新设置下 {entry.name} 加载失败，回滚: {e}")
+            config.update(restore)
+            try:
+                _mgr.load(entry)
+            except Exception as le:
+                _log("settings", f"回滚后 {entry.name} 仍加载失败: {le}")
+            raise HTTPException(400, f"新设置下模型加载失败，已回滚: {e}")
+
+
+@app.put("/admin/settings", tags=["admin"], dependencies=[Depends(_require_admin)])
+async def put_settings(patch: dict[str, Any]):
+    """只传要改的项；值给 null 恢复成环境变量的值。改设备、线程数、前缀缓存
+    会立刻重建当前模型的 pipeline。"""
+    await asyncio.to_thread(_apply_settings, patch)
+    _wake.set()
+    return _settings_view()
+
+
+def _prepare(req: ChatCompletionRequest) -> tuple[modelmgr.ModelEntry, str, list]:
+    """调用方必须已持有 _mgr.gen_lock。返回 (模型, prompt, 图片张量)。"""
+    entry = _need(req.model)
+    msgs, image_urls = _render_messages(req)
+    return entry, _apply_template(msgs), [_decode_image(u) for u in image_urls]
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 @app.post("/v1/chat/completions", tags=["openai"])
 def chat_completions(req: ChatCompletionRequest):
     if not req.messages:
         raise HTTPException(400, "messages 不能为空")
 
     max_tokens = req.effective_max_tokens
-    cfg = _gen_config(max_tokens, req.temperature, req.top_p, req.repetition_penalty,
-                      req.stop, req.top_k)
-    cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-    created = int(time.time())
+    cfg = _gen_config(req)
+    base = {"id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "created": int(time.time())}
+
+    def finish_reason(tool_calls: list, n_out: int) -> str:
+        if tool_calls:
+            return "tool_calls"
+        return "length" if n_out >= max_tokens else "stop"
 
     if not req.stream:
-        _acquire_gen_lock()
-        try:
-            entry = _need(req.model)
-            msgs, image_urls = _render_messages(req)
-            prompt = _apply_template(msgs)
-            images = _load_images(image_urls)
+        with _gen_slot():
+            entry, prompt, images = _prepare(req)
             out, n_out, n_in = _generate(prompt, cfg, images)
-        finally:
-            _mgr.gen_lock.release()
         tool_calls: list[dict[str, Any]] = []
-        if _tools_enabled(req):
-            out, tool_calls = _parse_tool_calls(out)
+        if req.tools_enabled:
+            out, tool_calls = toolcall.parse(out)
         message: dict[str, Any] = {"role": "assistant", "content": out}
         if tool_calls:
             message["tool_calls"] = tool_calls
-            finish = "tool_calls"
-        else:
-            finish = "length" if n_out >= max_tokens else "stop"
         return {
-            "id": cid,
+            **base,
             "object": "chat.completion",
-            "created": created,
             "model": entry.name,
-            "choices": [{
-                "index": 0,
-                "message": message,
-                "finish_reason": finish,
-            }],
-            "usage": {"prompt_tokens": n_in, "completion_tokens": n_out,
-                      "total_tokens": n_in + n_out},
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish_reason(tool_calls, n_out)}],
+            "usage": _usage(n_out, n_in),
         }
 
-    # 流式：锁在这里拿，一直持有到 SSE 生成器结束才还（可能在另一个线程里还，
-    # 所以 gen_lock 是普通 Lock）
+    # 流式：锁在这里拿，交给 _Stream 的工作线程去还
     _acquire_gen_lock()
     try:
-        entry = _need(req.model)
-        msgs, image_urls = _render_messages(req)
-        prompt = _apply_template(msgs)
-        images = _load_images(image_urls)
+        entry, prompt, images = _prepare(req)
+        stream = _Stream(prompt, cfg, images)
     except BaseException:
         _mgr.gen_lock.release()
         raise
 
     include_usage = bool(req.stream_options and req.stream_options.include_usage)
+    base |= {"object": "chat.completion.chunk", "model": entry.name}
+    if include_usage:
+        # 按 OpenAI 规范：开了 include_usage 后每个 chunk 带 usage: null，
+        # 最后单发一个 choices 为空、usage 有值的 chunk
+        base["usage"] = None
+
+    def chunk(delta: dict[str, Any], finish: str | None = None) -> str:
+        return _sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
 
     def sse() -> Iterator[str]:
-        def chunk(delta: dict[str, Any], finish: str | None) -> str:
-            payload: dict[str, Any] = {
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": entry.name,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-            }
-            if include_usage:
-                # 按 OpenAI 规范：开了 include_usage 后每个 chunk 带 usage: null，
-                # 最后单发一个 choices 为空、usage 有值的 chunk
-                payload["usage"] = None
-            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-        stats: dict[str, int] = {}
-        gen = _generate_stream(prompt, cfg, stats, images)
+        events = (toolcall.stream_events(iter(stream)) if req.tools_enabled
+                  else (("content", p) for p in stream))
+        yield chunk({"role": "assistant", "content": ""})
+        tool_calls: list[dict[str, Any]] = []
         try:
-            yield chunk({"role": "assistant", "content": ""}, None)
-            tool_calls: list[dict[str, Any]] = []
-            try:
-                for kind, data in _stream_events(gen, _tools_enabled(req)):
-                    if kind == "content":
-                        yield chunk({"content": data}, None)
-                    else:
-                        tool_calls = data
-            except Exception as e:
-                yield f"data: {json.dumps({'error': {'message': str(e)}}, ensure_ascii=False)}\n\n"
-                yield "data: [DONE]\n\n"
-                return
-            if tool_calls:
-                yield chunk({"tool_calls": [
-                    {"index": i, "id": c["id"], "type": "function", "function": c["function"]}
-                    for i, c in enumerate(tool_calls)
-                ]}, None)
-                finish = "tool_calls"
-            else:
-                finish = "length" if stats.get("tokens", 0) >= max_tokens else "stop"
-            yield chunk({}, finish)
-            if include_usage:
-                n_out = stats.get("tokens", 0)
-                n_in = stats.get("prompt_tokens", 0)
-                payload = {
-                    "id": cid, "object": "chat.completion.chunk", "created": created,
-                    "model": entry.name, "choices": [],
-                    "usage": {"prompt_tokens": n_in, "completion_tokens": n_out,
-                              "total_tokens": n_in + n_out},
-                }
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            for kind, data in events:
+                if kind == "content":
+                    yield chunk({"content": data})
+                else:
+                    tool_calls = data
+        except Exception as e:
+            yield _sse({"error": {"message": str(e)}})
             yield "data: [DONE]\n\n"
-        finally:
-            # 客户端提前断开时 Starlette 会关生成器，这里同样会走到。
-            # 先显式关内层生成器（叫停并等工作线程退出），再放锁
-            gen.close()
-            _mgr.gen_lock.release()
+            return
+        if tool_calls:
+            yield chunk({"tool_calls": [
+                {"index": i, "id": c["id"], "type": "function", "function": c["function"]}
+                for i, c in enumerate(tool_calls)
+            ]})
+        yield chunk({}, finish_reason(tool_calls, stream.completion_tokens))
+        if include_usage:
+            yield _sse({**base, "choices": [],
+                        "usage": _usage(stream.completion_tokens, stream.prompt_tokens)})
+        yield "data: [DONE]\n\n"
 
-    return StreamingResponse(
-        sse(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return _StreamResponse(sse(), stream)
 
 
 if __name__ == "__main__":

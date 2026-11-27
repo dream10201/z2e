@@ -7,10 +7,12 @@ stub 的 generate 会返回当前加载模型的名字，所以只要有交错�
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,13 +38,16 @@ class _Tok:
         return "x"
 
 
-class _Res(str):
-    @property
-    def perf_metrics(self):
-        class M:
-            def get_num_generated_tokens(self):
-                return 1
-        return M()
+class _Res:
+    def __init__(self, text):
+        self.texts = [text]
+
+    class perf_metrics:
+        get_num_generated_tokens = staticmethod(lambda: 1)
+        get_num_input_tokens = staticmethod(lambda: 3)
+
+
+SLOW = threading.Event()   # 置位后 generate 变成一个要吐 20 秒的长流
 
 
 class StubPipe:
@@ -54,8 +59,14 @@ class StubPipe:
     def get_tokenizer(self):
         return _Tok()
 
-    def generate(self, prompt, generation_config=None, streamer=None):
+    def generate(self, inputs, generation_config=None, streamer=None):
         time.sleep(0.05)
+        if SLOW.is_set():
+            for _ in range(400):
+                time.sleep(0.05)
+                if streamer("慢") != ov_genai.StreamingStatus.RUNNING:
+                    break
+            return _Res(self.name)
         if streamer is not None:
             for ch in self.name:
                 streamer(ch)
@@ -65,7 +76,7 @@ class StubPipe:
 
 import modelmgr  # noqa: E402
 
-modelmgr.make_pipe = lambda model, device, cache: StubPipe(model)
+modelmgr.make_pipe = StubPipe
 
 import server  # noqa: E402
 
@@ -110,6 +121,54 @@ def main():
         bad = [(rep, got) for rep, got in results if rep != got]
         assert not bad, f"{label} 上报模型与实际生成不一致: {bad[:3]}"
         print(f"{label} 16 并发请求交替切换模型: 全部一致（{len(results)} 条）")
+
+    # 流式响应中途客户端断连：生成要被叫停、锁要还回来，下一个请求不能被堵住
+    body = json.dumps({"model": NAMES[0], "stream": True,
+                       "messages": [{"role": "user", "content": "x"}]}).encode()
+    SLOW.set()
+    try:
+        with socket.create_connection(("127.0.0.1", PORT)) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                         b"Content-Type: application/json\r\n"
+                         b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            got = b""
+            while got.count(b"data: ") < 3:
+                got += sock.recv(4096)
+    finally:
+        SLOW.clear()
+    t0 = time.time()
+    assert chat(NAMES[0]) == (NAMES[0], NAMES[0])
+    assert time.time() - t0 < 5, f"断连后下一个请求等了 {time.time() - t0:.1f}s"
+    print(f"流式中途断连后锁已释放（下一个请求 {time.time() - t0:.2f}s 完成）")
+
+    # 排队封顶：锁被占住时最多 _MAX_QUEUED 个请求等着，多出来的立刻 503，
+    # /health 不受影响；放锁后排着的全部成功
+    def status(_):
+        try:
+            chat(NAMES[0])
+            return 200
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    extra = 8
+    server._mgr.gen_lock.acquire()
+    try:
+        with ThreadPoolExecutor(max_workers=server._MAX_QUEUED + extra) as ex:
+            futs = [ex.submit(status, i) for i in range(server._MAX_QUEUED + extra)]
+            time.sleep(2)
+            t0 = time.time()
+            urllib.request.urlopen(BASE + "/health", timeout=10)
+            assert time.time() - t0 < 1, "排队占满时 /health 被拖慢"
+            rejected = [f.result() for f in futs if f.done()]
+            assert rejected == [503] * extra, rejected
+            server._mgr.gen_lock.release()
+            results = [f.result() for f in futs]
+    except BaseException:
+        if server._mgr.gen_lock.locked():
+            server._mgr.gen_lock.release()
+        raise
+    assert results.count(200) == server._MAX_QUEUED, results
+    print(f"排队封顶 ok（{server._MAX_QUEUED} 个排队成功，{extra} 个立刻 503）")
 
     print("--- 并发一致性通过 ---")
 
