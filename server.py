@@ -110,6 +110,7 @@ def _apply_serve_hours() -> None:
         elif _mgr.current is None and _resume_entry is not None:
             _log("serve-hours", f"进入服务时段，装回 {_resume_entry.name}")
             _mgr.load(_resume_entry)
+            _align_logged(config.AUTO_EXPORT)
 
 
 async def _serve_hours_watcher() -> None:
@@ -146,6 +147,8 @@ async def lifespan(app: FastAPI):
             # 不带模型也要起来：换设备、换模型都得靠 API / Web 页面
             _resume_entry = None
             _log("startup", f"加载 {entry.name} 失败，先不带模型启动: {e}")
+        else:
+            await asyncio.to_thread(_realign, config.AUTO_EXPORT)
     watcher = asyncio.create_task(_serve_hours_watcher())
     yield
     watcher.cancel()
@@ -155,7 +158,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="z2e — Zero to Endpoint",
     version="2.2.0",
-    description="decoder-only 因果语言模型 / 多模态 VLM 服务，INT4 权重，跑在 Intel iGPU / CPU 上。",
+    description="decoder-only 因果语言模型 / 多模态 VLM 服务，FP16 或量化权重，跑在 Intel iGPU / CPU 上。",
     lifespan=lifespan,
 )
 
@@ -301,6 +304,50 @@ def _load(entry: modelmgr.ModelEntry) -> None:
     except Exception as e:
         _log("load", f"{entry.name} 加载失败: {e}")
         raise HTTPException(500, f"模型 {entry.name!r} 加载失败: {e}")
+
+
+def _align(export: bool) -> str | None:
+    """让当前模型和量化开关对齐，调用方必须已持有 _mgr.gen_lock。开关对应格式的
+    那份导出过就换过去，装不上则装回原来的并抛出；没导出过且 export 为真就启动
+    后台导出，导完由 _exporter.on_done 换，此时返回给用户看的说明。"""
+    cur = _mgr.current
+    if cur is None:
+        return None
+    want = modelmgr.preferred(cur)
+    if want.path != cur.path:
+        try:
+            _mgr.load(want)
+        except Exception:
+            _mgr.load(cur)
+            raise
+        return None
+    fmt = config.weight_format()
+    if not export or not cur.source or cur.weight_format == fmt:
+        return None
+    if not modelmgr.Exporter.available():
+        raise RuntimeError(f"{cur.name} 没有 {fmt} 版本，当前环境也没有导出依赖")
+    # 这一档已经在导了就不用再起
+    job = _exporter.job
+    if not (_exporter.busy and job.target == str(modelmgr.dir_for(cur.source))):
+        _exporter.start(cur.source)
+    return f"正在导出 {cur.source} 的 {fmt} 版本，导完自动切换"
+
+
+def _align_logged(export: bool) -> None:
+    """没有用户在等结果的场合（启动、时段恢复、导出完成）用：对齐不了只记日志。"""
+    try:
+        if msg := _align(export):
+            _log("quantize", msg)
+    except Exception as e:
+        _log("quantize", f"当前模型没法对齐量化开关: {e}")
+
+
+def _realign(export: bool) -> None:
+    with _mgr.gen_lock:
+        _align_logged(export)
+
+
+_exporter.on_done = lambda: _realign(False)
 
 
 def _need(model_ref: str | None) -> modelmgr.ModelEntry:
@@ -614,7 +661,8 @@ def pull_model(req: PullRequest):
     if not modelmgr.pull_allowed(req.model):
         raise HTTPException(
             403, f"模型 {req.model!r} 不在允许导出的列表里，用 MODEL_ALLOWLIST 配置")
-    if modelmgr.resolve(req.model) is not None:
+    entry = modelmgr.resolve(req.model)
+    if entry is not None and entry.weight_format in (None, config.weight_format()):
         return {"status": "done", "message": "已经导出过了"}
     try:
         job = _exporter.start(req.model)
@@ -658,7 +706,8 @@ async def get_settings():
     return _settings_view()
 
 
-def _apply_settings(patch: dict[str, Any]) -> None:
+def _apply_settings(patch: dict[str, Any]) -> str | None:
+    """返回要提示给用户的话（量化开关触发了后台导出时）。"""
     restore = {k: config.overrides.get(k) for k in patch}
     try:
         changed = config.update(patch)
@@ -667,31 +716,36 @@ def _apply_settings(patch: dict[str, Any]) -> None:
             f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()))
     except OSError as e:
         raise HTTPException(500, f"设置写不进 {config.MODELS_ROOT}: {e}")
-    if not changed & config.PIPELINE_KEYS:
-        return
+    if not changed & (config.PIPELINE_KEYS | {"quantize"}):
+        return None
     with _gen_slot():
         entry = _mgr.current
         if entry is None:
-            return
+            return None
         try:
-            _mgr.reload()
+            notice = _align(export=True) if "quantize" in changed else None
+            # _align 换了模型的话，新 pipeline 已经是按新设置建的
+            if changed & config.PIPELINE_KEYS and _mgr.current is entry:
+                _mgr.reload()
         except Exception as e:
-            _log("settings", f"新设置下 {entry.name} 加载失败，回滚: {e}")
+            _log("settings", f"新设置下 {entry.name} 没法生效，回滚: {e}")
             config.update(restore)
             try:
                 _mgr.load(entry)
             except Exception as le:
                 _log("settings", f"回滚后 {entry.name} 仍加载失败: {le}")
-            raise HTTPException(400, f"新设置下模型加载失败，已回滚: {e}")
+            raise HTTPException(400, f"新设置没法生效，已回滚: {e}")
+    return notice
 
 
 @app.put("/admin/settings", tags=["admin"], dependencies=[Depends(_require_admin)])
 async def put_settings(patch: dict[str, Any]):
     """只传要改的项；值给 null 恢复成环境变量的值。改设备、线程数、前缀缓存
-    会立刻重建当前模型的 pipeline。"""
-    await asyncio.to_thread(_apply_settings, patch)
+    会立刻重建当前模型的 pipeline；改量化开关会把当前模型换成对应权重格式的那份，
+    没导出过就先在后台导出，此时返回里带 notice。"""
+    notice = await asyncio.to_thread(_apply_settings, patch)
     _wake.set()
-    return _settings_view()
+    return _settings_view() | ({"notice": notice} if notice else {})
 
 
 def _prepare(req: ChatCompletionRequest) -> tuple[modelmgr.ModelEntry, str, list]:

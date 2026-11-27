@@ -18,8 +18,10 @@ x-common: &common
     - MODELS_ROOT=/models
     - OV_DEVICE=${OV_DEVICE:-GPU}
     # 固定启动模型用这个；不设则按上次使用的模型 -> MODEL_ALLOWLIST 第一个
-    # -> 内置清单。目录名自动派生（Qwen/Qwen3-8B -> Qwen3-8B-int4-ov）
+    # -> 内置清单。目录名自动派生（Qwen/Qwen3-8B -> Qwen3-8B-fp16-ov）
     - MODEL_ID=${MODEL_ID:-}
+    # 量化开关：1 = 权重量化成 WEIGHT_FORMAT，不设 = FP16
+    - QUANTIZE=${QUANTIZE:-}
     - WEIGHT_FORMAT=${WEIGHT_FORMAT:-int4}
     # 国内下载慢可以设 HF_ENDPOINT=https://hf-mirror.com
     - HF_ENDPOINT=${HF_ENDPOINT:-}

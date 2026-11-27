@@ -11,7 +11,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 MODELS_ROOT = Path(os.environ.get("MODELS_ROOT", "/models"))
+# 量化开关打开时用的权重格式
 WEIGHT_FORMAT = os.environ.get("WEIGHT_FORMAT", "int4")
+AUTO_EXPORT = os.environ.get("AUTO_EXPORT", "1") == "1"
 DEFAULT_MODEL = os.environ.get("MODEL_DIR") or os.environ.get("MODEL_ID") or ""
 OV_CACHE = os.environ.get("OV_CACHE") or None
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
@@ -51,6 +53,7 @@ class RuntimeSettings(BaseModel):
                         description="推理设备：GPU / CPU / AUTO")
     threads: int = Field(default=4, ge=1, le=512, description="CPU 推理线程数")
     prefix_caching: bool = Field(default=False, description="前缀缓存（KV cache 常驻内存）")
+    quantize: bool = Field(default=False, description="权重量化成 WEIGHT_FORMAT；关 = FP16")
     gen_wait_seconds: float = Field(default=300, gt=0, le=86400, description="排队上限（秒）")
     serve_hours: str = Field(default="", description="服务时段 HH:MM-HH:MM，空 = 全天")
 
@@ -69,6 +72,7 @@ _ENV_NAMES = {
     "device": "OV_DEVICE",
     "threads": "OV_THREADS",
     "prefix_caching": "OV_PREFIX_CACHING",
+    "quantize": "QUANTIZE",
     "gen_wait_seconds": "GEN_WAIT_SECONDS",
     "serve_hours": "SERVE_HOURS",
 }
@@ -104,6 +108,11 @@ def _load_overrides() -> dict[str, Any]:
 _defaults = _from_env()
 overrides: dict[str, Any] = _load_overrides()
 runtime: RuntimeSettings = _merge(overrides)
+
+
+def weight_format() -> str:
+    """量化开关当前对应的权重格式。export_int4.sh 里有同一条规则。"""
+    return WEIGHT_FORMAT if runtime.quantize else "fp16"
 
 
 def update(patch: dict[str, Any]) -> set[str]:

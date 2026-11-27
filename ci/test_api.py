@@ -24,13 +24,19 @@ FAKE_OUT = "边缘推理降低了时延。"
 
 # 造两个假模型，验证注册表和运行时切换
 ROOT = Path(tempfile.mkdtemp(prefix="z2e-models-"))
-for name, src in [("Hy-MT2-7B-int4-ov", "tencent/Hy-MT2-7B"),
-                  ("Qwen3-8B-int4-ov", "Qwen/Qwen3-8B")]:
+
+
+def fake_model(name, src, weight_format="int4"):
     d = ROOT / name
     d.mkdir()
     (d / "openvino_model.xml").write_text("<net/>")
     (d / "openvino_model.bin").write_bytes(b"\0" * 16)
-    (d / ".z2e.json").write_text(json.dumps({"model_id": src, "weight_format": "int4"}))
+    (d / ".z2e.json").write_text(json.dumps({"model_id": src, "weight_format": weight_format}))
+    return d
+
+
+fake_model("Hy-MT2-7B-int4-ov", "tencent/Hy-MT2-7B")
+fake_model("Qwen3-8B-int4-ov", "Qwen/Qwen3-8B")
 # 假 VLM：多模态导出产物没有 openvino_model.xml，语言塔叫 openvino_language_model.xml
 _vlm = ROOT / "FakeVLM-int4-ov"
 _vlm.mkdir()
@@ -41,6 +47,7 @@ _vlm.mkdir()
 
 os.environ["MODELS_ROOT"] = str(ROOT)
 os.environ["OV_DEVICE"] = "CPU"
+os.environ["QUANTIZE"] = "1"               # 假模型都是 int4 的
 os.environ.setdefault("MODEL_ID", "tencent/Hy-MT2-7B")
 
 
@@ -70,6 +77,8 @@ class StubPipe:
     def __init__(self, path):
         if config.runtime.device == "BAD":
             raise RuntimeError("没有这个设备")
+        if (Path(path) / "broken").exists():
+            raise RuntimeError("权重坏了")
         self.path = path
 
     def get_tokenizer(self):
@@ -446,6 +455,65 @@ def main():
     wait_status("ok")
     assert get("/health")[1]["model"] == "Hy-MT2-7B-int4-ov"
     print("服务时段热改 ok（卸载 / 503 / 装回）")
+
+    # 量化开关：对应格式的那份导出过就直接换；repo id / 裸名字跟着开关走，目录名固定
+    def chat_model(ref):
+        return post("/v1/chat/completions",
+                    {"model": ref, "messages": [{"role": "user", "content": "x"}]})[1]["model"]
+
+    fake_model("Hy-MT2-7B-fp16-ov", "tencent/Hy-MT2-7B", "fp16")
+    modelmgr._scan_cache = None
+    s = put({"quantize": False})
+    assert s["values"]["quantize"] is False and "notice" not in s, s
+    assert get("/health")[1]["model"] == "Hy-MT2-7B-fp16-ov"
+    assert chat_model("tencent/Hy-MT2-7B") == "Hy-MT2-7B-fp16-ov"
+    assert chat_model("Hy-MT2-7B") == "Hy-MT2-7B-fp16-ov"
+    assert chat_model("Hy-MT2-7B-int4-ov") == "Hy-MT2-7B-int4-ov"
+    assert post("/admin/pull", {"model": "tencent/Hy-MT2-7B"})[1]["status"] == "done"
+    # 另一档没导出过：只有它时照样能用；手动导出认格式，只有另一档不算导出过
+    assert chat_model("Qwen/Qwen3-8B") == "Qwen3-8B-int4-ov"
+    fake = FakeExporter()
+    server._exporter = fake
+    os.environ["MODEL_ALLOWLIST"] = "*"
+    try:
+        assert post("/admin/pull", {"model": "Qwen/Qwen3-8B"})[1]["status"] == "running"
+        assert fake.started == ["Qwen/Qwen3-8B"], fake.started
+    finally:
+        server._exporter = real
+        del os.environ["MODEL_ALLOWLIST"]
+    put({"quantize": None})
+    # 拨开关时那一档没导出过（导出脚本换成假的）：起后台导出，期间原模型继续服务、
+    # 开关来回拨不重复起导出，导完自动换过去
+    script = ROOT / "fake-export.sh"
+    script.write_text('sleep 2\nmkdir "$OUT"\necho "<net/>" > "$OUT/openvino_model.xml"\n'
+                      'echo "$QUANTIZE" > "$OUT/quantize-env"\n'
+                      'echo "{\\"model_id\\": \\"$MODEL_ID\\", \\"weight_format\\": \\"fp16\\"}"'
+                      ' > "$OUT/.z2e.json"\n')
+    real_script, modelmgr._EXPORT_SCRIPT = modelmgr._EXPORT_SCRIPT, script
+    try:
+        assert "fp16" in put({"quantize": False})["notice"]
+        put({"quantize": True})
+        assert "fp16" in put({"quantize": False})["notice"]
+        assert get("/health")[1]["model"] == "Qwen3-8B-int4-ov"
+        for _ in range(100):
+            if get("/health")[1]["model"] == "Qwen3-8B-fp16-ov":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"导完没有自动换过去: {get('/admin/pull')[1]}")
+    finally:
+        modelmgr._EXPORT_SCRIPT = real_script
+    assert (ROOT / "Qwen3-8B-fp16-ov" / "quantize-env").read_text().strip() == "0"
+    # 换过去装不上：设置回滚，原来的模型还在
+    (ROOT / "Qwen3-8B-int4-ov" / "broken").touch()
+    err = expect_error(lambda: put({"quantize": True}), 400)
+    assert "回滚" in err["detail"], err
+    assert get("/admin/settings")[1]["values"]["quantize"] is False
+    assert get("/health")[1]["model"] == "Qwen3-8B-fp16-ov"
+    (ROOT / "Qwen3-8B-int4-ov" / "broken").unlink()
+    s = put({"quantize": None})
+    assert s["overridden"] == [] and get("/health")[1]["model"] == "Qwen3-8B-int4-ov", s
+    print("量化开关 ok（直接切换 / 后台导出后切换 / 装不上回滚）")
 
     # 导出超时：连导出脚本的子进程一起杀掉，任务转 failed
     script = ROOT / "slow-export.sh"

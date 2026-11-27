@@ -214,7 +214,7 @@ td.name { font-weight: 500; overflow-wrap: anywhere; }
   </div>
   <form class="card" id="server-form">
     <h2>服务设置</h2>
-    <p class="hint">保存后立即生效并持久化，优先于环境变量。改设备、线程数、前缀缓存会重新加载当前模型。</p>
+    <p class="hint">保存后立即生效并持久化，优先于环境变量。改设备、线程数、前缀缓存、量化会重新加载当前模型。</p>
     <div class="field">
       <label for="s-device">推理设备</label>
       <div><input type="text" id="s-device" name="device" list="devices" required>
@@ -230,6 +230,11 @@ td.name { font-weight: 500; overflow-wrap: anywhere; }
       <label for="s-prefix_caching">前缀缓存</label>
       <div><input type="checkbox" id="s-prefix_caching" name="prefix_caching">
         <span class="hint">多轮对话只计算新增部分，KV cache 常驻内存 <button type="button" class="btn link" data-reset="prefix_caching" hidden>恢复默认</button></span></div>
+    </div>
+    <div class="field">
+      <label for="s-quantize">量化</label>
+      <div><input type="checkbox" id="s-quantize" name="quantize">
+        <span class="hint">关闭用 FP16 权重，打开用量化权重；当前模型缺的那一份会先在后台导出，导完自动切换 <button type="button" class="btn link" data-reset="quantize" hidden>恢复默认</button></span></div>
     </div>
     <div class="field">
       <label for="s-gen_wait_seconds">排队上限（秒）</label>
@@ -574,7 +579,7 @@ $("pull-go").onclick = () => {
 };
 
 // ---------- 设置 ----------
-const FIELDS = ["device", "threads", "prefix_caching", "gen_wait_seconds", "serve_hours"];
+const FIELDS = ["device", "threads", "prefix_caching", "quantize", "gen_wait_seconds", "serve_hours"];
 let server = null;
 const fieldValue = (k) => {
   const input = $("s-" + k);
@@ -609,8 +614,9 @@ async function loadSettings() {
 async function saveSettings(patch) {
   if (!Object.keys(patch).length) return toast("没有改动");
   await busy($("server-save"), "应用中…", async () => {
-    renderSettings(await getJSON("/admin/settings", { method: "PUT", body: patch, admin: true }));
-    toast("已保存");
+    const s = await getJSON("/admin/settings", { method: "PUT", body: patch, admin: true });
+    renderSettings(s);
+    toast(s.notice ?? "已保存");
   });
   refreshHealth();
 }

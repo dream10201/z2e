@@ -1,7 +1,7 @@
 # Zero to Endpoint
 
-一条命令，从零到一个能调的 OpenAI 兼容端点：自动下载模型、量化成 INT4、
-起好 HTTP 服务。基于 OpenVINO GenAI，面向 Intel iGPU / CPU 的边缘小机器
+一条命令，从零到一个能调的 OpenAI 兼容端点：自动下载模型、转成 OpenVINO IR
+（可选量化成 INT4）、起好 HTTP 服务。基于 OpenVINO GenAI，面向 Intel iGPU / CPU 的边缘小机器
 （主力目标是 i3-N305）。
 启动时按「上次使用的模型 → `MODEL_DIR`/`MODEL_ID` → `MODEL_ALLOWLIST` 第一个 →
 内置清单」的顺序选模型。
@@ -33,7 +33,7 @@ docker compose logs -f            # 看导出进度
 ```bash
 docker run -d --name z2e --device /dev/dri \
   -p 8000:8000 -v /your/path/models:/models \
-  -e MODEL_ID=Qwen/Qwen3-8B \
+  -e MODEL_ID=Qwen/Qwen3-8B -e QUANTIZE=1 \
   ghcr.io/dream10201/z2e
 ```
 
@@ -50,10 +50,11 @@ docker run -d --name z2e --device /dev/dri \
 
 ## 换模型
 
-`MODEL_ID` 收 HF repo id，目录名自动派生（`Qwen/Qwen3-8B` → `Qwen3-8B-int4-ov`）：
+`MODEL_ID` 收 HF repo id，目录名由它和权重格式派生（`Qwen/Qwen3-8B` →
+`Qwen3-8B-fp16-ov`，打开[量化](#量化)后是 `Qwen3-8B-int4-ov`）：
 
 ```bash
-echo "MODEL_ID=Qwen/Qwen3-8B" >> .env
+printf 'MODEL_ID=Qwen/Qwen3-8B\nQUANTIZE=1\n' >> .env
 docker compose up -d api
 ```
 
@@ -70,6 +71,7 @@ curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 ```
 
 `model` 字段认三种写法：目录名 `Qwen3-8B-int4-ov`、HF repo id `Qwen/Qwen3-8B`、裸名字 `Qwen3-8B`。
+目录名固定指那一份导出物；后两种指量化开关对应的那一档，那一档没导出过就用已有的另一档。
 
 **请求没导出的模型会自动触发导出**：只要它在允许列表里，服务就启动后台导出并回
 503 + `Retry-After`，进度看 `GET /admin/pull`，导完重发请求即可。也可以显式触发：
@@ -146,9 +148,10 @@ system prompt，模型输出的 `<tool_call>{...}</tool_call>` 解析回标准�
 
 **热改设置**：`PUT /admin/settings` 只传要改的项，立即生效并存到
 `$MODELS_ROOT/.z2e-settings.json`，优先于环境变量；值给 `null` 恢复成环境变量的值。
-可改的项：`device`、`threads`、`prefix_caching`、`gen_wait_seconds`、`serve_hours`
-（对应下表的 `OV_DEVICE`、`OV_THREADS`、`OV_PREFIX_CACHING`、`GEN_WAIT_SECONDS`、
-`SERVE_HOURS`）。改前三项会重新加载当前模型，加载失败则回滚。
+可改的项：`device`、`threads`、`prefix_caching`、`quantize`、`gen_wait_seconds`、`serve_hours`
+（对应下表的 `OV_DEVICE`、`OV_THREADS`、`OV_PREFIX_CACHING`、`QUANTIZE`、`GEN_WAIT_SECONDS`、
+`SERVE_HOURS`）。改前三项会重新加载当前模型，改 `quantize` 见[量化](#量化)；
+新设置下模型装不上则回滚。
 
 ```bash
 curl -X PUT localhost:8000/admin/settings -H 'Content-Type: application/json' \
@@ -171,6 +174,7 @@ curl -X PUT localhost:8000/admin/settings -H 'Content-Type: application/json' \
 | `OV_CACHE` | 空（compose 里是 `/models/.ovcache`） | GPU kernel 编译缓存目录 |
 | `OV_THREADS` | `4` | CPU 推理线程数（只在 `OV_DEVICE=CPU` 时生效） |
 | `OV_PREFIX_CACHING` | `0` | `1` 开前缀缓存（continuous-batching 后端，KV cache 常驻内存） |
+| `QUANTIZE` | `0` | 量化开关：`1` 用量化成 `WEIGHT_FORMAT` 的权重，`0` 用 FP16，见[量化](#量化) |
 | `GEN_WAIT_SECONDS` | `300` | 生成锁排队上限，超时回 503 + `Retry-After` |
 | `SERVE_HOURS` | 空（全天服务） | 只在这个时段驻留模型（本地时间，`HH:MM-HH:MM`，支持跨零点）。时段外卸载模型，请求回 503，`/health` 返回 `sleeping` |
 | `IMAGE_MAX_BYTES` | `20971520` | VLM 图片输入的单张大小上限（字节） |
@@ -183,8 +187,8 @@ curl -X PUT localhost:8000/admin/settings -H 'Content-Type: application/json' \
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `AUTO_EXPORT` | `1` | 容器启动发现模型缺失时自动导出；`0` 则拒绝启动 |
-| `WEIGHT_FORMAT` | `int4` | 量化格式：`int4` / `int8` |
+| `AUTO_EXPORT` | `1` | 容器启动发现模型缺失时自动导出；`0` 则拒绝启动，启动时也不补导出量化开关对应的那一档 |
+| `WEIGHT_FORMAT` | `int4` | 量化开关打开时的权重格式：`int4` / `int8` |
 | `GROUP_SIZE` | `128` | INT4 量化分组大小 |
 | `RATIO` | `1.0` | INT4 层占比，`0.8` 表示 20% 层留 INT8 |
 | `EXPORT_TASK` | `auto` | optimum-cli 的导出 task，按模型架构自动推断 |
@@ -195,9 +199,21 @@ curl -X PUT localhost:8000/admin/settings -H 'Content-Type: application/json' \
 compose 专用：`RENDER_GID`（宿主机 `stat -c %g /dev/dri/renderD128`）、
 `API_PORT`（宿主机端口，默认 8000）。
 
-## 量化配置
+## 量化
 
-`export_int4.sh` 用 data-free 的 INT4 对称量化：
+权重格式由量化开关决定，默认关。同一个模型的两档各占一个目录，可以并存：
+
+| 开关 | 权重 | 目录名 |
+| --- | --- | --- |
+| 关 | FP16 | `<模型>-fp16-ov` |
+| 开 | `WEIGHT_FORMAT`，默认 INT4 | `<模型>-<WEIGHT_FORMAT>-ov` |
+
+开关用 `QUANTIZE` 给初值，在 Web「设置」页或 `PUT /admin/settings` 的 `quantize` 热改。
+改开关时当前模型换成对应的那一档：导出过就直接换；没导出过就在后台导出（`GET /admin/pull`
+查状态），期间原来那档继续服务，导完自动换。启动时也会这样对齐，`AUTO_EXPORT=0` 时
+只换不导。只有 `export_int4.sh` 导出的模型能这样换。
+
+打开时 `export_int4.sh` 用 data-free 的 INT4 对称量化：
 
 ```
 --weight-format int4 --group-size 128 --ratio 1.0 --sym
