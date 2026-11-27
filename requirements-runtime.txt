@@ -1,7 +1,9 @@
-openvino==2026.3.0
-openvino-genai==2026.3.0.0
-openvino-tokenizers==2026.3.0.0
-fastapi==0.141.1
-uvicorn[standard]==0.52.3
+# 不固定版本：构建时取最新，三件套之间的版本对齐由它们自己的依赖声明保证。
+# 实际装了什么看镜像里的 /opt/venv/versions.txt
+openvino
+openvino-genai
+openvino-tokenizers
+fastapi
+uvicorn[standard]
 # VLM 图片输入解码用
-pillow==12.3.0
+pillow

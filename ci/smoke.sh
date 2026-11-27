@@ -34,8 +34,14 @@ echo "--- 导出工具链 ---"
 python - <<'PY'
 import nncf, optimum.intel, torch
 print("torch", torch.__version__, "/ nncf", nncf.__version__, "-> 自动导出可用")
+# torch 不固定版本后，万一解析到 PyPI 的 CUDA 版，镜像会无声多出 ~3GB
+assert torch.__version__.endswith("+cpu"), f"装到了非 CPU 版 torch：{torch.__version__}"
 PY
 command -v optimum-cli >/dev/null && echo "optimum-cli ok"
+
+echo "--- 本次构建解析到的版本 ---"
+grep -iE '^(openvino|optimum|transformers|torch|nncf|fastapi|uvicorn|pillow)' /opt/venv/versions.txt
+dpkg-query -W -f='${Package} ${Version}\n' 'intel-igc-*' intel-opencl-icd 'libze-intel-gpu*' 'libigdgmm*'
 
 echo "--- HTTP API（stub 掉模型）---"
 HERE="$(cd "$(dirname "$0")" && pwd)"

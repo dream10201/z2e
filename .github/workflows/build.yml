@@ -51,6 +51,11 @@ jobs:
             type=ref,event=tag
             type=sha,format=short
 
+      # 依赖不固定版本，靠这个值破层缓存：同一天内的构建共用缓存，跨天重装最新
+      - name: 依赖刷新日期
+        id: deps
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: 构建并推送
         uses: docker/build-push-action@v7
         with:
@@ -60,6 +65,8 @@ jobs:
           load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            DEPS_REFRESH=${{ steps.deps.outputs.date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

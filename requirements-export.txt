@@ -1,11 +1,13 @@
 # 只在导出 INT4 IR 时需要；运行时不用
+# 不固定版本：构建时取最新。
+# CPU 版 torch 的版本号带 +cpu 后缀，比 PyPI 上同版本的 CUDA 版排序更高，
+# 所以会优先选中；ci/smoke.sh 里有断言兜底
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.13.0
-optimum==2.3.0
-optimum-intel[openvino]==2.1.0
-nncf==3.3.0
-# optimum-intel（含 git main）锁 transformers<5.6，5.5.4 是约束内最新，
-# Hy-MT2（hunyuan_v1_dense）实测能加载。注意：Qwen3.5 系导出用不了这个版本——
-# optimum-intel 的导出配置把它硬锁在 transformers==5.2.0（见 optimum-intel#1786），
-# 真要导 Qwen3.5 就临时降到 5.2.0
-transformers==5.5.4
+torch
+optimum
+optimum-intel[openvino]
+nncf
+# transformers 不单独列：optimum-intel 对它有上限（2.2.0 是 <5.6），让解析器
+# 自己取约束内最新。Qwen3.5 系在 optimum-intel 2.2.0 下只能用 transformers 5.2.x
+# 导出（见 optimum-intel#1786），上游主分支已修，等下一个正式版发布后
+# 重新构建就会自动带上，这里不用改
